@@ -20,12 +20,28 @@
     },
     "ComfyUI-ppm": {
       "url": "https://github.com/pamparamm/ComfyUI-ppm.git",
-      "commit": "4826dfddfb75f8fe431a3627f407e9421418bcaf",
+      "commit": "b273ad410a8f259f2b316d2a021303fc013f8b79",
       "license": "AGPL-3.0-or-later (ComfyUI custom node in its own process; its unmodified source + LICENSE ship in engines/bundled/ComfyUI-ppm)",
       "optional": true,
       "path": "engines/ComfyUI/custom_nodes/ComfyUI-ppm",
       "env": "comfy",
-      "used_for": "NegPip（マイナスの強さ・MOSS-Image の強調）、左右で描き分ける（Attention Couple）、白飛びを抑える（RescaleCFGPost）、スケジューラー ays / gits。ComfyUI v0.45.0 で読み込めることを確かめた 11-07 の版（Anima と MOSS-Image の NegPip の修正を含む）"
+      "used_for": "NegPip（マイナスの強さ・MOSS-Image の強調）、左右で描き分ける（Attention Couple）、白飛びを抑える（RescaleCFGPost）、スケジューラー ays / gits、Anima の参照画像（Anima Reference (PPM)。SnapRef のアダプターを読む）。ComfyUI v0.45.0 で読み込めることを CPU で確かめた 11-28 の版（SnapRef v2s の「画風だけ」に対応した版）"
+    },
+    "SnapRef-Moss": {
+      "url": "https://github.com/ArcAnima/SnapRef.git",
+      "commit": "a8c3ebab37b2cb84f327fce481d03bf21ef99769",
+      "subdir": "comfyui_nodes/snapref_moss",
+      "license": "Apache-2.0 (ComfyUI custom node in its own process; the unmodified folder comfyui_nodes/snapref_moss + its LICENSE ship in engines/bundled/SnapRef-Moss)",
+      "version": "0.1.0",
+      "optional": true,
+      "path": "engines/ComfyUI/custom_nodes/snapref_moss",
+      "env": "comfy",
+      "pip": [
+        "onnxruntime==1.32.0",
+        "flatbuffers==25.12.19",
+        "protobuf==7.36.2"
+      ],
+      "used_for": "MOSS-Image の参照画像（SnapRef Moss (Advanced)）。ArcAnima/SnapRef のリポジトリのうち、MOSS-Image 用のノードのフォルダー（comfyui_nodes/snapref_moss）だけを使う。12-06 の版。pip の 3 つは、参照画像の背景を取り除く処理（isnetis）に使う onnxruntime とその部品で、おすすめのモデルから「SnapRef Moss PRE1」を追加したときにだけ ComfyUI の環境に入れる（無くてもノードは動き、そのときは背景ごと読む）"
     },
     "ComfyUI-Moss-Image-Edit-Native": {
       "url": "https://github.com/PedroMarinhoDev/ComfyUI-Moss-Image-Edit-Native.git",

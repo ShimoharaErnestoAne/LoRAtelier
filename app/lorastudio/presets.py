@@ -29,6 +29,8 @@ FIELDS = {
     "optimizer_type": ("オプティマイザー", "str", ""),
     "lr_scheduler": ("学習率スケジューラー", "str", ""),
     "blocks_to_swap": ("ブロックスワップ数", "int", "VRAM が足りないときに増やします（遅くなります）。"),
+    "gradient_checkpointing_skip_blocks": ("勾配チェックポイント除外ブロック数", "int",
+                                           "VRAM に余裕があるとき増やすと学習が速くなります（0 = 全ブロック省メモリ、Anima / MOSS-Image 用）。"),
     "caption_dropout_rate": ("説明文ドロップアウト率", "float", ""),
     # MOSS-Image only: chosen from the GPU's VRAM (sd-scripts docs/moss_image_train_network.md 7.1)
     "convrot_int8": ("本体を INT8 で読み込む（1 = はい、0 = いいえ）", "int",
@@ -75,7 +77,8 @@ def defaults(family: str, kind: str, variant: str, n_images: int, vram_mb: int |
     elif family == "anima":
         d.update(learning_rate=1e-4, network_dim=32 if kind == "style" else 16,
                  network_alpha=32 if kind == "style" else 16, train_batch_size=2,
-                 optimizer_type="AdamW8bit", lr_scheduler="constant", blocks_to_swap=0)
+                 optimizer_type="AdamW8bit", lr_scheduler="constant", blocks_to_swap=0,
+                 gradient_checkpointing_skip_blocks=0)
         if variant == "anima29":
             # 40 blocks instead of 28 (about 1.4x the weights and activations): estimated, not measured
             if vram_mb and vram_mb < 14000:
@@ -125,7 +128,8 @@ def defaults(family: str, kind: str, variant: str, n_images: int, vram_mb: int |
             int8_te = 0 if vram_mb >= 23000 else 1
             swap = 28 if vram_mb < 11500 else 16 if vram_mb < 13500 else 0
         d.update(learning_rate=1e-4, network_dim=16, network_alpha=1.0, train_batch_size=1, optimizer_type="AdamW8bit",
-                 lr_scheduler="constant", blocks_to_swap=swap, convrot_int8=int8_dit, convrot_int8_text_encoder=int8_te)
+                 lr_scheduler="constant", blocks_to_swap=swap, gradient_checkpointing_skip_blocks=0,
+                 convrot_int8=int8_dit, convrot_int8_text_encoder=int8_te)
     elif family == "h3_image":
         # ai-toolkit (arch minimax_h3_image), in its own option names.  The arch's UI defaults (ui.tsx): LoRA rank and
         # alpha 16; its general defaults: lr 1e-4, adamw8bit, constant schedule, batch 1.  The model is made for 4 MP
@@ -192,7 +196,8 @@ def merged(defaults_: dict, overrides: dict) -> tuple[dict, list[str]]:
 # Settings whose sensible values depend on the model family (engine docs give different values per family).
 # They are copied only between projects of the same family.
 FAMILY_KEYS = {"learning_rate", "network_dim", "network_alpha", "train_batch_size", "optimizer_type",
-               "lr_scheduler", "blocks_to_swap", "convrot_int8", "convrot_int8_text_encoder"}
+               "lr_scheduler", "blocks_to_swap", "gradient_checkpointing_skip_blocks",
+               "convrot_int8", "convrot_int8_text_encoder"}
 _STEP_KEYS = {"max_train_steps", "save_every_n_steps"}
 
 
@@ -233,6 +238,43 @@ def apply_snapshot(snap: dict, family: str, fixed_steps: bool = False) -> tuple[
 
 # families whose engine can keep part of the model in system memory while training (blocks_to_swap): the largest value
 BLOCK_SWAP_MAX = {"anima": 26, "krea2": 26, "qwen_image": 58, "qwen_image21": 31, "zimage": 28, "moss_image": 40}
+# sd-scripts v0.13.0 partial gradient checkpointing (--gradient_checkpointing_skip_blocks): Anima / MOSS-Image
+SKIP_BLOCKS_MAX = {"anima": 40, "moss_image": 42}
+
+
+def is_prodigy(opt: str) -> bool:
+    low = str(opt or "").strip().lower()
+    return low == "prodigy" or low.startswith("prodigy") or ".prodigy" in low
+
+
+def is_schedulefree(opt: str) -> bool:
+    return "schedulefree" in str(opt or "").strip().lower()
+
+
+def optimizer_presets(family: str) -> list[dict]:
+    """Curated optimizer choices installed in the family's training environment, with compatible LR/scheduler hints."""
+    if family in AITK_FAMILIES:
+        return [
+            {"value": "adamw8bit", "label": "adamw8bit（標準・省 VRAM）"},
+            {"value": "automagic", "label": "automagic（学習率を自動調整）", "lr_scheduler": "constant"},
+            {"value": "prodigy", "label": "prodigy（学習率を自動調整・LR=1.0）", "learning_rate": 1.0, "lr_scheduler": "constant"},
+        ]
+    if family in NO_CAPTION_DROPOUT:
+        return [
+            {"value": "adamw8bit", "label": "adamw8bit（標準・省 VRAM）"},
+            {"value": "adamw", "label": "adamw（フル精度）"},
+            {"value": "adafactor", "label": "adafactor（省メモリ・適応型）"},
+        ]
+    return [
+        {"value": "AdamW8bit", "label": "AdamW8bit（標準・省 VRAM）"},
+        {"value": "AdamWScheduleFree", "label": "AdamWScheduleFree（スケジュール調整不要・constant 推奨）",
+         "lr_scheduler": "constant"},
+        {"value": "Prodigy", "label": "Prodigy（学習率を自動調整・LR=1.0）",
+         "learning_rate": 1.0, "lr_scheduler": "constant"},
+        {"value": "prodigyplus.ProdigyPlusScheduleFree",
+         "label": "ProdigyPlusScheduleFree（学習率・スケジュール自動調整・LR=1.0）",
+         "learning_rate": 1.0, "lr_scheduler": "constant"},
+    ]
 
 
 def validate(family: str, values: dict) -> list[str]:
@@ -242,8 +284,9 @@ def validate(family: str, values: dict) -> list[str]:
         errs.append("学習ステップ数は 50 以上にしてください。")
     if values["save_every_n_steps"] <= 0 or values["save_every_n_steps"] > values["max_train_steps"]:
         errs.append("保存間隔は 1 以上、学習ステップ数以下にしてください。")
-    if not (1e-7 <= float(values["learning_rate"]) <= 1e-2):
-        errs.append("学習率が範囲外です (1e-7 〜 1e-2)。")
+    lr_max = 2.0 if is_prodigy(values.get("optimizer_type")) else 1e-2
+    if not (1e-7 <= float(values["learning_rate"]) <= lr_max):
+        errs.append(f"学習率が範囲外です (1e-7 〜 {lr_max:g})。")
     if int(values["network_dim"]) < 1 or int(values["network_dim"]) > 256:
         errs.append("rank は 1〜256 にしてください。")
     if "resolution" in values and (values["resolution"] % 64 or not (512 <= values["resolution"] <= 2048)):
@@ -253,6 +296,9 @@ def validate(family: str, values: dict) -> list[str]:
     bmax = BLOCK_SWAP_MAX.get(family)
     if bmax is not None and not (0 <= int(values.get("blocks_to_swap", 0)) <= bmax):
         errs.append(f"ブロックスワップ数は 0〜{bmax} にしてください。")
+    smax = SKIP_BLOCKS_MAX.get(family)
+    if smax is not None and not (0 <= int(values.get("gradient_checkpointing_skip_blocks", 0)) <= smax):
+        errs.append(f"勾配チェックポイント除外ブロック数は 0〜{smax} にしてください。")
     if family == "krea2" and int(values.get("train_batch_size", 1)) > 1 and int(values.get("blocks_to_swap", 0)) > 0:
         pass  # allowed, just slow
     for k in ("convrot_int8", "convrot_int8_text_encoder"):
@@ -320,6 +366,18 @@ def setting_warnings(family: str, values: dict) -> list[str]:
     if sch and not known_sch:
         out.append(f"学習率スケジューラー「{sch}」は、この学習エンジンが知っている名前の中にありません。綴りが違うと、モデルを読み込んだ"
                    "あとで学習が失敗します。入れた名前を確かめてください（名前は小文字で書きます。例: cosine、constant）。")
+    if known_opt and is_schedulefree(opt) and sch and sch not in ("constant", "constant_with_warmup"):
+        out.append(f"Schedule-Free 系オプティマイザー（{opt}）では学習率スケジューラーに「constant」を使うのが推奨です"
+                   f"（現在: {sch}）。減衰スケジューラーを併用すると学習が途中で進みにくくなる場合があります。")
+    try:
+        lr_val = float(values.get("learning_rate") or 0)
+    except (TypeError, ValueError):
+        lr_val = 0.0
+    if known_opt and is_prodigy(opt) and 0 < lr_val < 0.1:
+        out.append(f"Prodigy 系オプティマイザー（{opt}）は学習率を自動調整するため、通常は学習率 1.0 を指定します"
+                   f"（現在: {lr_val:g}）。小さい値のままだと特徴がほとんど学習されないことがあります。")
+    if int(values.get("gradient_checkpointing_skip_blocks") or 0) > 0 and int(values.get("blocks_to_swap") or 0) > 0:
+        out.append("勾配チェックポイント除外ブロック数とブロックスワップ数を同時に増やすと、VRAM 消費と転送が増えて不安定になる場合があります。")
     try:
         rate = float(values.get("caption_dropout_rate") or 0)
     except (TypeError, ValueError):

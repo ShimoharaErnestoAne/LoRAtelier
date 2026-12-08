@@ -120,8 +120,11 @@ def summary(images: list[dict], mode: str) -> dict:
 
 def on_white(im):
     """RGB picture with its transparent parts on white, as the analysis sees it (the engines drop the alpha
-    channel, which leaves the colour stored under it: usually black)."""
+    channel, which leaves the colour stored under it: usually black).  16-bit / 32-bit grey images are scaled
+    to 8 bits first so Pillow's convert("RGB") does not clip values above 255 to solid white."""
     from PIL import Image
+    from . import fastcheck
+    im = fastcheck.to_8bit(im)
     if im.mode == "P" or "transparency" in im.info:
         im = im.convert("RGBA")
     if im.mode in ("RGBA", "LA", "PA", "RGBa", "La"):

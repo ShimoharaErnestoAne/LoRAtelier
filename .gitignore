@@ -15,6 +15,7 @@
 !/start_intranet.bat
 !/engines.lock.json
 !/更新履歴.md
+!/RELEASE_NOTES_20261209.md
 
 /engines/*
 !/engines/i2t/

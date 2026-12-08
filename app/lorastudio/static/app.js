@@ -3022,6 +3022,7 @@ async function loadPlan() {
   bindMaskPanel(plan.mask);
   $("#t-batch").ontoggle = (e) => { S.batchOpen = e.target.open; };
   drawBatch(plan);
+  if (typeof drawOptimizerPresets === "function") drawOptimizerPresets(el, plan);
   $$("[data-k]", el).forEach((inp) => inp.onchange = () => {
     const t = inp.dataset.type, k = inp.dataset.k;
     const val = t === "int" ? parseInt(inp.value, 10) : t === "float" ? parseFloat(inp.value) : inp.value;
@@ -3203,7 +3204,21 @@ function onRunEvent(m) {
   const r = S.runs.find((x) => x.id === m.run);
   if (!r) return;
   if (m.status) { r.status = m.status; r.status_label = { queued: "待機", preparing: "準備", training: "学習", evaluating: "評価", done: "完了", cancelled: "中止", failed: "失敗" }[m.status]; }
-  if (m.progress) r.progress = { ...(r.progress || {}), ...m.progress };
+  if (m.progress) {
+    const prevHist = (r.progress && r.progress.loss_hist) || [];
+    r.progress = { ...(r.progress || {}), ...m.progress };
+    if (!m.progress.loss_hist && m.progress.loss_point) {
+      const hist = prevHist.slice();
+      const pt = m.progress.loss_point;
+      if (!hist.length || hist[hist.length - 1][0] !== pt[0]) {
+        hist.push(pt);
+        if (hist.length > 400) r.progress.loss_hist = hist.filter((_, idx) => idx % 2 === 0);
+        else r.progress.loss_hist = hist;
+      } else {
+        r.progress.loss_hist = hist;
+      }
+    }
+  }
   const ended = m.status && ["done", "failed", "cancelled"].includes(m.status);
   if (ended) refreshRunsSoon();
   const logOpen = !$(`#log-${m.run}`).hidden;
@@ -3346,6 +3361,7 @@ async function renderResults(soft = false) {
     </div>
     <div class="panel cmp" id="r-cmp"></div>
     <div class="col" style="margin-top:12px">
+      <div class="panel" id="r-ema" hidden></div>
       <div class="panel" id="r-more"></div>
       <div class="panel" id="r-runs"></div>
       <div class="panel" id="r-export"></div>
@@ -3355,6 +3371,7 @@ async function renderResults(soft = false) {
   $("#r-run").onchange = (e) => { S.resultsRun = +e.target.value; S.resultsEv = null; S.picked = null; renderResults(); };
   if ($("#r-ev")) $("#r-ev").onchange = (e) => { S.resultsEv = S.resShown.evId = +e.target.value; drawCompare(run, evals.find((x) => x.id === S.resultsEv), ckpts); };
   drawCompare(run, ev, ckpts);
+  if (typeof drawEmaPanel === "function") drawEmaPanel(run, ckpts);
   drawMore(run, ckpts);
   drawRunPicker(usable);
   drawExport(run, ckpts);
@@ -3506,6 +3523,7 @@ async function loadRunCompare() {
 function ckLabel(k, ckpts) {
   if (k === "base") return "LoRA なし";
   if (k === "final") return "最終";
+  if (Number(k) < 0) return `EMA 合成 #${-Number(k)}`;
   return `ステップ ${k}`;
 }
 
@@ -3610,7 +3628,7 @@ function drawMore(run, ckpts) {
   const el = $("#r-more");
   const steps = ckpts.map((c) => c.step ?? "final");
   el.innerHTML = `<h2>比較を追加</h2>
-    <div class="row small">保存版: ${steps.map((s) => `<label><input type="checkbox" class="m-ck" value="${s}" ${s === "final" ? "checked" : ""}> ${s === "final" ? "最終" : s}</label>`).join(" ")}</div>
+    <div class="row small">保存版: ${steps.map((s) => `<label><input type="checkbox" class="m-ck" value="${s}" ${s === "final" ? "checked" : ""}> ${esc(ckLabel(s))}</label>`).join(" ")}</div>
     <div class="row small" style="margin-top:6px">強さ <input type="text" id="m-str" value="0.6, 0.8, 1.0" style="width:130px">
       seed <input type="text" id="m-seeds" value="1234, 5678, 9012" style="width:150px"><button class="small" id="m-rand">ランダムにする</button>
       <label><input type="checkbox" id="m-base" checked> LoRA なしも並べる</label></div>
@@ -4019,6 +4037,8 @@ async function renderSettings(keep = false) {
       <div class="muted small">学習の前に、画像と説明文を学習用の形に変換します（キャッシュ）。残しておくと、同じ画像と説明文で次に学習するときに変換を省けるので、学習が早く始まります。そのかわり、プロジェクトのフォルダーの容量が増えます。チェックを外すと、今あるキャッシュをすべて消し、これからは学習が終わるたびに消します。学習中の回のキャッシュは、その回が終わってから消します。画像、説明文、学習した LoRA は消えません。</div>
       <div class="row" style="margin-top:10px" id="s-lo"><button id="s-lo-count">すべてのプロジェクトの学習データを破棄する</button></div>
       <div class="muted small">すべてのプロジェクトの途中保存の LoRA、再開用の保存データ、学習用キャッシュを消します。書き出した LoRA の元の保存版、素材、説明文、比較画像は残すので、学習し直すことはできます。消した保存版は比較や書き出しに使えなくなり、途中からの再開もできなくなります。学習中・予約中の回と、比較画像を作っている回は消しません。</div></div>
+    <div class="panel" style="margin-bottom:14px" id="s-speedup"></div>
+    <div class="panel" style="margin-bottom:14px" id="s-tagger"></div>
     ${storageHtml(sto)}
     ${misplacedHtml(lib.misplaced)}
     <div class="panel" style="margin-bottom:14px"><h2>モデルの置き場所</h2>
@@ -4070,7 +4090,8 @@ async function renderSettings(keep = false) {
       <div style="margin-top:6px"><a href="#/dict"><button class="small">辞書を開く</button></a></div></div>
     <div id="s-i2t"></div>
     <div class="panel" style="margin-top:14px"><h2>ログ</h2><div id="s-logs" class="small muted">読み込み中…</div></div>`;
-  const parts = [drawAppLogs(), drawCatalog(), drawShare(), drawI2tSettings()];   // drawn when their answers come
+  const parts = [drawAppLogs(), drawCatalog(), drawShare(), drawI2tSettings(),
+                 ...(typeof drawExtraSettingsPanels === "function" ? [drawExtraSettingsPanels()] : [])];   // drawn when their answers come
   bindImport();
   const extra = () => {
     const fam = d.variants[$("#s-variant").value].family;
@@ -4730,8 +4751,15 @@ async function renderImageGen() {
           <textarea id="ig-right" rows="2" style="flex:1;min-width:200px" placeholder="右側だけに描くもの（例: 1girl, blue hair, black coat）">${esc((f.regions || {}).right || "")}</textarea></div>
         <div class="small muted">2 人を並べるときなどに、左半分と右半分で別の内容を描きます。上のプロンプトは画像全体に効きます（例: 2girls, standing, park）。SDXL 系と Anima で使えます。</div></div>
       <label>元画像（任意）</label><div id="ig-init"></div>
+      <label>参照画像（任意）</label><div id="ig-ref"></div>
       <label>枚数</label><div class="row"><input type="number" id="ig-count" min="1" max="100" step="1" style="width:90px" value="${esc(f.count || 1)}">
-        <span class="small muted">枚（1〜100。seed を 1 ずつ変えて順に生成し、途中で中止できます）</span></div>
+        <span class="small muted">枚（1〜100）</span>
+        <span class="small" style="margin-left:8px">同時生成</span>
+        <select id="ig-batch" style="width:auto" title="VRAM に余裕があるモデルで複数枚を同時生成すると合計時間が短縮されます（元画像・参照画像・左右描き分け・H3-Image では自動で 1 枚ずつになります）">
+          <option value="1" ${(f.batch_size || 1) === 1 ? "selected" : ""}>1 枚ずつ（標準）</option>
+          <option value="2" ${f.batch_size === 2 ? "selected" : ""}>2 枚同時（高速・VRAM増）</option>
+          <option value="4" ${f.batch_size === 4 ? "selected" : ""}>4 枚同時（高速・VRAM大）</option>
+        </select></div>
     </div>
     <details style="margin-top:8px"><summary class="small">詳細設定</summary>
       <div class="fields" style="margin-top:8px">
@@ -4747,6 +4775,22 @@ async function renderImageGen() {
         <div class="field"><div class="lab"><span>白飛びを抑える</span><span>初期値 使わない</span></div>
           <select data-igs="rescale"><option value="">使わない</option><option value="on" ${sm.rescale === "on" ? "selected" : ""}>使う</option></select>
           <div class="muted small">CFG を高くしたときの白飛びや色の濃くなりすぎを抑えます（NoobAI の v-pred 系などで起きやすい）。</div></div>
+        <div class="field"><div class="lab"><span>EasyCache（ステップ間キャッシュ）</span><span>初期値 共通設定</span></div>
+          <select data-igs="easycache">
+            <option value="" ${!sm.easycache ? "selected" : ""}>共通設定に従う</option>
+            <option value="off" ${sm.easycache === "off" ? "selected" : ""}>使わない</option>
+            <option value="light" ${sm.easycache === "light" ? "selected" : ""}>控えめ（画質重視）</option>
+            <option value="balanced" ${sm.easycache === "balanced" ? "selected" : ""}>標準（推奨）</option>
+            <option value="fast" ${sm.easycache === "fast" ? "selected" : ""}>強め（速度重視）</option>
+          </select>
+          <div class="muted small">変化の小さいステップを自動で省略して高速化します（ComfyUI v0.45 標準機能・追加導入不要）。</div></div>
+        <div class="field"><div class="lab"><span>torch.compile（高速化）</span><span>初期値 共通設定</span></div>
+          <select data-igs="compile">
+            <option value="" ${!sm.compile ? "selected" : ""}>共通設定に従う</option>
+            <option value="off" ${sm.compile === "off" ? "selected" : ""}>使わない</option>
+            <option value="on" ${sm.compile === "on" ? "selected" : ""}>使う（Inductor）</option>
+          </select>
+          <div class="muted small">初回はコンパイルに時間がかかりますが、同じサイズでの 2 枚目以降が高速になります（設定画面で Triton の導入が必要です）。</div></div>
         ${igExtraFields(f)}
       </div>
       <div class="muted small" style="margin-top:4px">空欄の項目は、モデルに合わせた初期値で生成します。スケジューラーの ays・gits は、少ないステップでも仕上がりやすい種類です。</div>
@@ -4764,10 +4808,11 @@ async function renderImageGen() {
   igDrawSizes();
   igDrawCheck(S.ig.check, S.ig.notes);
   igDrawHistory();
-  $$("#ig-pos, #ig-neg, #ig-left, #ig-right, #ig-w, #ig-h, #ig-count, [data-igs], #ig-vae, #ig-te, #ig-attn").forEach((x) => { x.oninput = igSaveSoon; x.onchange = igSaveSoon; });
+  $$("#ig-pos, #ig-neg, #ig-left, #ig-right, #ig-w, #ig-h, #ig-count, #ig-batch, [data-igs], #ig-vae, #ig-te, #ig-attn").forEach((x) => { x.oninput = igSaveSoon; x.onchange = igSaveSoon; });
   $("#ig-pos").addEventListener("input", debounce(() => igTrig(), 200));
   $("#ig-w").onchange = $("#ig-h").onchange = () => { igDrawSizes(); igSaveSoon(); };
   igDrawInit();
+  igDrawRef();
   igDrawInfo();
   igShowExtras();
   $("#ig-model").onchange = async () => {
@@ -5595,10 +5640,12 @@ function igRead() {
   return {
     model_id: selModelId($("#ig-model")), positive: igToEn("pos").text, negative: igToEn("neg").text,
     width: num($("#ig-w").value), height: num($("#ig-h").value), count: Math.max(1, Math.min(100, Math.round(+$("#ig-count").value || 1))),
+    batch_size: $("#ig-batch") ? (+$("#ig-batch").value || 1) : ((S.ig.form || {}).batch_size || 1),
     seed: seed && seed.value !== "" ? num(seed.value) : null, sampling,
     regions: { left: $("#ig-left").value.trim(), right: $("#ig-right").value.trim() },
     loras: readLoraRows($("#ig-loras")),
     init_image: (S.ig.form || {}).init_image || null,
+    ref: igRefRead(),
     vae: $("#ig-vae") ? $("#ig-vae").value : (S.ig.form || {}).vae || "",
     te: $("#ig-te") ? $("#ig-te").value : (S.ig.form || {}).te || "",
     attention: $("#ig-attn") ? $("#ig-attn").value : (S.ig.form || {}).attention || "",
@@ -5646,6 +5693,101 @@ function igDrawInit() {
       if (file) igSetInit(file);
     });
   }
+}
+
+/* 参照画像 (SnapRef): pictures of a character (Anima: or of an art style) that the model reads while generating, without
+   a LoRA.  Anima and MOSS-Image only; S.ig.ref is what the server says about the chosen model (usable, how many
+   pictures, the adapters there are and the modes they know).  The pictures and their settings live in the form's
+   "ref": { images: [{ name, weight }], mode, strength, fidelity, adapter }. */
+const IG_REF_MODES = [["cs", "キャラクターと画風"], ["char", "キャラクターだけ"], ["style", "画風だけ"]];
+function igRefRead() {
+  const ref = (S.ig && S.ig.form || {}).ref;
+  if (!ref || !(ref.images || []).length) return null;
+  const num = (sel, d) => { const i = $(sel); const v = i && i.value !== "" ? Number(i.value) : NaN; return isNaN(v) ? d : v; };
+  return {
+    images: ref.images.map((im, i) => ({ name: im.name, weight: num(`[data-rfw="${i}"]`, im.weight ?? 1) })),
+    mode: $("#ig-rfmode") ? $("#ig-rfmode").value : ref.mode || "cs",
+    strength: num("#ig-rfstr", ref.strength ?? 1), fidelity: num("#ig-rffid", ref.fidelity ?? 1),
+    adapter: $("#ig-rfad") ? $("#ig-rfad").value : ref.adapter || "",
+  };
+}
+
+function igDrawRef() {
+  const el = $("#ig-ref");
+  if (!el) return;
+  const v = S.ig.ref || {}, ref = (S.ig.form || {}).ref || null, list = (ref && ref.images) || [];
+  const moss = v.family === "moss_image", max = v.max || 0;
+  const src = (n) => `/api/imagegen/ref/${encodeURIComponent(n)}`;
+  const thumbs = list.length ? `<div class="row" style="flex-wrap:wrap;gap:6px;align-items:flex-start">${list.map((im, i) => `<div style="text-align:center">
+      <div style="position:relative"><img src="${src(im.name)}" alt="" style="width:84px;height:84px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">
+        <button class="small" data-rfx="${i}" title="この参照画像を外す" style="position:absolute;top:2px;right:2px;padding:0 6px">×</button></div>
+      ${v.usable && list.length > 1 ? `<input type="number" data-rfw="${i}" min="0.05" max="2" step="0.05" style="width:70px;margin-top:2px" value="${esc(im.weight ?? 1)}" title="この画像を、ほかの画像に比べてどのくらい重く見るか（1 が標準）">` : ""}</div>`).join("")}</div>` : "";
+  if (!v.usable) {
+    el.innerHTML = `${thumbs}<div class="small ${list.length ? "warntext" : "muted"}">${list.length ? "いま選んでいるモデルでは、参照画像を使えません。" : ""}参照画像（SnapRef）は、Anima と MOSS-Image のモデルで使えます。</div>`;
+  } else {
+    const cur = (ref && ref.mode) || "cs", modes = v.modes || [];
+    const adName = (pth) => { const a = (v.adapters || []).find((x) => x.path === pth); return a ? a.name : ""; };
+    const settings = list.length ? `<div class="row" style="margin-top:6px;flex-wrap:wrap">
+        ${moss ? "" : `<span class="small">参照のしかた</span><select id="ig-rfmode">${IG_REF_MODES.map(([k, label]) =>
+          `<option value="${k}" ${k === cur ? "selected" : ""} ${modes.includes(k) || k === cur ? "" : "disabled"}>${label}${modes.includes(k) ? "" : "（対応するアダプターがありません）"}</option>`).join("")}</select>`}
+        <span class="small">強さ</span><input type="number" id="ig-rfstr" min="0" max="2" step="0.05" style="width:74px" value="${esc(ref.strength ?? 1)}">
+        <span class="small">忠実度</span><input type="number" id="ig-rffid" min="0" max="1" step="0.05" style="width:74px" value="${esc(ref.fidelity ?? 1)}">
+        ${(v.adapters || []).length > 1 ? `<span class="small">アダプター</span><select id="ig-rfad" style="max-width:260px">
+          <option value="">自動${v.chosen && !ref.adapter ? `（${esc(adName(v.chosen))}）` : ""}</option>
+          ${v.adapters.map((a) => `<option value="${esc(a.path)}" title="${esc(a.path)}" ${a.path === ref.adapter ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>`
+          : v.chosen ? `<span class="small muted">アダプター: ${esc(adName(v.chosen))}</span>` : ""}</div>
+      <div class="muted small">強さは 1 が標準で、0 にすると参照画像を使いません（2 まで）。忠実度は 1 で画像の細部まで保ち、下げるとプロンプトが効きやすくなります
+        （服を変えたいときは、服をプロンプトに書いて 0.5〜0.75 に）。${list.length > 1 ? "画像の下の数字は、その画像をほかの画像に比べてどのくらい重く見るかです（1 が標準）。" : ""}</div>` : "";
+    const none = !(v.adapters || []).length ? `<div class="small warntext">${moss ? "MOSS-Image" : "Anima"} 用の参照アダプター（SnapRef）がまだありません。
+        <a href="#/settings">「設定」</a>の「おすすめのモデル」から「${esc(v.catalog || "")}」を追加すると使えます。</div>` : "";
+    const hint = moss
+      ? `キャラクターの画像を 1〜${max} 枚入れると、LoRA を学習しなくても、そのキャラクターを描きます（SnapRef Moss・試験導入）。プロンプトには場面（ポーズ・場所・カメラ）だけを書き、キャラクターの見た目は書きません。
+         キャラクターは、画像の絵柄ごと写ります。同じキャラクターの顔のアップと全身を一緒に入れると、どちらか 1 枚より安定します。別々のキャラクターを 2 人入れると、1 人に混ざります。背景が透明な画像は、キャラクターだけを読みます。`
+      : `キャラクターの画像（または画風の見本）を入れると、LoRA を学習しなくても、その画像のキャラクターや画風で描きます（SnapRef・試験導入、${max} 枚まで）。
+         「キャラクターと画風」「キャラクターだけ」では、プロンプトに場面だけを書きます。「画風だけ」では、キャラクターもプロンプトに書きます。複数入れるときは、同じキャラクター（「画風だけ」なら同じ作者）の画像にします。`;
+    el.innerHTML = `${thumbs}${settings}${none}
+      <div class="row" style="margin-top:4px">${list.length < max ? `<button class="small" id="ig-rf-pick">${list.length ? "参照画像を追加" : "画像を選ぶ"}</button>` : ""}
+        <span class="muted small">${hint} 画像はここにドロップするか、マウスをこの枠に乗せて貼り付ける（Ctrl+V）こともできます。</span>
+        <input type="file" id="ig-rf-file" accept="image/*" multiple hidden></div>`;
+    const pick = $("#ig-rf-pick");
+    if (pick) pick.onclick = () => $("#ig-rf-file").click();
+    $("#ig-rf-file").onchange = (e) => igAddRef([...e.target.files]);
+    $$("#ig-rfstr, #ig-rffid, [data-rfw]", el).forEach((x) => { x.oninput = igSaveSoon; x.onchange = igSaveSoon; });
+    // the mode / the adapter change what the server checks (and which adapter is used): saved at once
+    $$("#ig-rfmode, #ig-rfad", el).forEach((x) => { x.onchange = () => igSave(); });
+  }
+  $$("[data-rfx]", el).forEach((b) => b.onclick = () => {
+    const now = igRefRead();
+    const images = now.images.filter((_, i) => i !== +b.dataset.rfx);
+    S.ig.form = { ...igRead(), ref: images.length ? { ...now, images } : null };
+    igDrawRef(); igSave();
+  });
+  if (!el.dataset.drop) {
+    el.dataset.drop = "1";
+    el.addEventListener("dragover", (e) => { e.preventDefault(); });
+    el.addEventListener("drop", (e) => { e.preventDefault(); igAddRef([...(e.dataTransfer.files || [])]); });
+  }
+}
+
+async function igAddRef(files) {
+  files = files.filter((f) => f && f.type.startsWith("image/"));
+  if (!files.length) return;
+  const v = S.ig.ref || {};
+  if (!v.usable) return toast("参照画像は、Anima と MOSS-Image のモデルで使えます", "err");
+  const cur = igRefRead() || { images: [], mode: "cs", strength: 1, fidelity: 1, adapter: "" };
+  const images = [...cur.images];
+  try {
+    for (const file of files) {   // one after another, then one save
+      if (images.length >= v.max) { toast(`参照画像は ${v.max} 枚までです`); break; }
+      const r = await fetch("/api/imagegen/ref", { method: "POST", body: file });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || "画像を読み込めませんでした");
+      if (!images.some((x) => x.name === j.name)) images.push({ name: j.name, weight: 1 });
+    }
+  } catch (e) { fail(e); }
+  if (!$("#ig-ref")) return;
+  S.ig.form = { ...igRead(), ref: images.length ? { ...cur, images } : null };
+  igDrawRef(); igSave();
 }
 
 /* 詳細設定の VAE / CLIP / アテンション: the files in the vae / text_encoders folders instead of the model's own, and
@@ -5739,7 +5881,7 @@ function igWorkflowHtml() {
     return `<div class="panel" style="margin-top:6px;padding:8px"><div class="row"><b>workflow のまま生成します</b>
         <span class="small muted">${esc(w.source)}・ノード ${w.nodes} 個${w.summary ? `・${esc(w.summary)}` : ""}</span>
         <div class="spacer"></div><button class="small" id="ig-wf-off">workflow を使わない</button></div>
-      <div class="small muted">モデル・LoRA・サンプラーなどの設定は workflow のものを使い、下の欄のモデル・LoRA・左右の描き分け・元画像・詳細設定（アテンション以外）は使いません。
+      <div class="small muted">モデル・LoRA・サンプラーなどの設定は workflow のものを使い、下の欄のモデル・LoRA・左右の描き分け・元画像・参照画像・詳細設定（アテンション以外）は使いません。
         プロンプト・ネガティブ・画像サイズ・seed・枚数・アテンションは、この画面のものを使います。「workflow を使わない」を押すと、下の欄の設定で生成します。</div></div>`;
   }
   if (!loaded) return "";
@@ -5785,8 +5927,13 @@ async function igSetInit(file) {
 }
 document.addEventListener("paste", (e) => {
   if (!$("#ig-init") || ["INPUT", "TEXTAREA"].includes((document.activeElement || {}).tagName)) return;
-  const item = [...(e.clipboardData ? e.clipboardData.items : [])].find((x) => x.type.startsWith("image/"));
-  if (item) { e.preventDefault(); igSetInit(item.getAsFile()); }
+  const items = [...(e.clipboardData ? e.clipboardData.items : [])].filter((x) => x.type.startsWith("image/"));
+  if (!items.length) return;
+  e.preventDefault();
+  // pasted with the mouse over the 参照画像 box: a reference picture; anywhere else: the source image
+  const refBox = $("#ig-ref");
+  if (refBox && refBox.matches(":hover")) igAddRef(items.map((x) => x.getAsFile()));
+  else igSetInit(items[0].getAsFile());
 });
 
 function igDrawCheck(errs, notes) {
@@ -5808,6 +5955,8 @@ async function igSave() {
     S.ig.form = body; S.ig.native = r.native; S.ig.size = r.size; S.ig.default_sampling = r.default_sampling;
     igSizeLimits();
     if ((r.edit || null) !== (S.ig.edit || null)) { S.ig.edit = r.edit || null; igDrawInit(); }
+    // another model / mode / adapter: what the 参照画像 box offers changed (not redrawn while its numbers are typed)
+    if (JSON.stringify(r.ref || null) !== JSON.stringify(S.ig.ref || null)) { S.ig.ref = r.ref || null; igDrawRef(); }
     st.textContent = "保存済み";
     igDrawCheck(r.check, r.notes);
     showDefaultSampling(main, "igs", "igd", r.default_sampling);
@@ -5857,8 +6006,8 @@ async function igReset() {
   igSaveSoon.cancel();   // a save of the old inputs still waiting would land after the reset and bring them back
   const before = igRead();
   const body = { model_id: before.model_id, width: before.width, height: before.height, attention: before.attention,
-    positive: "", negative: "", loras: [], count: 1, seed: null, sampling: {}, regions: { left: "", right: "" },
-    init_image: null, denoise: null, vae: "", te: "", workflow: "", workflow_offer: "" };
+    positive: "", negative: "", loras: [], count: 1, batch_size: 1, seed: null, sampling: {}, regions: { left: "", right: "" },
+    init_image: null, denoise: null, vae: "", te: "", workflow: "", workflow_offer: "", ref: null };
   try { await api("/api/imagegen/form", { method: "PUT", body }); } catch (e) { return fail(e); }
   S.igInfo = null;
   await renderImageGen();
@@ -5888,6 +6037,7 @@ function igSettingsText(s) {
   const file = (p) => p ? p.split(/[\\/]/).pop() : "モデルのもの";
   return `${s.model_name} ／ LoRA: ${lo} ／ ${s.width}×${s.height} ／ seed ${s.seed} ／ ${s.sampling.steps} steps・CFG ${s.sampling.cfg}・${s.sampling.sampler}・${s.sampling.scheduler}${s.sampling.rescale === "on" ? "・白飛び抑制" : ""}${s.regions ? ` ／ 左: ${s.regions[0] || "なし"}・右: ${s.regions[1] || "なし"}` : ""}`
     + (s.edit ? " ／ 元画像を指示で編集" : s.init_image ? ` ／ 元画像から（変化の強さ ${s.denoise}）` : "")
+    + (s.ref ? ` ／ 参照画像 ${s.ref.images.length} 枚（${s.family === "anima" ? `${(IG_REF_MODES.find(([k]) => k === s.ref.mode) || [, s.ref.mode])[1]}・` : ""}強さ ${s.ref.strength}・忠実度 ${s.ref.fidelity}・${s.ref.adapter_name}）` : "")
     + ` ／ VAE: ${file(s.vae)} ／ CLIP（テキストエンコーダー）: ${file(s.te)} ／ ${attn}`;
 }
 
@@ -5982,7 +6132,8 @@ function igDrawHistory() {
           width: s.width, height: s.height, count: s.count, seed: s.seed, sampling: s.sampling_overrides,
           init_image: s.init_image || null, denoise: s.denoise ?? null,
           regions: s.regions ? { left: s.regions[0] || "", right: s.regions[1] || "" } : null,
-          vae: s.vae || "", te: s.te || "", attention: s.attention || "", workflow: s.workflow || "" } });
+          ref: s.ref ? { images: s.ref.images, mode: s.ref.mode, strength: s.ref.strength, fidelity: s.ref.fidelity, adapter: s.ref.adapter } : null,
+          vae: s.vae || "", te: s.te || "", attention: s.attention || "", batch_size: s.batch_size || 1, workflow: s.workflow || "" } });
       } catch (err) { return fail(err); }
       await renderImageGen(); window.scrollTo(0, 0);
       toast("フォームをこの結果の設定に戻しました（seed も同じです）");

@@ -64,7 +64,7 @@ def _done_mask(env, p, iid, mode="person", value=255):
     f.parent.mkdir(parents=True, exist_ok=True)
     m = np.zeros((80, 120), np.uint8)
     m[:, :60] = value
-    Image.fromarray(m, "L").save(f)
+    Image.fromarray(m).save(f)
     p.set_fields(iid, mask={mode: {"status": "done", "coverage": 0.5, "people": 1, "version": env["masks"].MASK_VERSION,
                                    "crop": env["masks"].crop_of(im, mode)}})
 

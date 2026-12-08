@@ -129,7 +129,8 @@ def test_a_misspelt_optimizer_or_scheduler_is_a_warning_not_an_error(env):
     # the names the engines take, as the presets and the engines' own help write them
     for opt in ("AdamW8bit", "adamw8bit", "AdamW", "Prodigy", "DAdaptAdam", "AdaFactor", "Lion", "RAdam", "SGD",
                 "bitsandbytes.optim.AdEMAMix8bit", ""):
-        assert presets.setting_warnings("sdxl", dict(VALUES, optimizer_type=opt)) == [], opt
+        extra = {"learning_rate": 1.0} if opt == "Prodigy" else {}
+        assert presets.setting_warnings("sdxl", dict(VALUES, optimizer_type=opt, **extra)) == [], opt
     for sch in ("constant", "cosine", "cosine_with_restarts", "constant_with_warmup", "linear", "polynomial", "adafactor",
                 "adafactor:0.0001", "piecewise_constant"):
         assert presets.setting_warnings("anima", dict(VALUES, lr_scheduler=sch)) == [], sch

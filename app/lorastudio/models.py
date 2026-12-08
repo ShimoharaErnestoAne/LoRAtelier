@@ -321,6 +321,31 @@ CATALOG = [
              "生成画面の「高速生成」で、8 ステップの LoRA と選べます。生成のときだけ使い、学習と比較画像には使いません。Base 版には使えません。"
              "作者は bf16 版の本体で試しています。",
      "files": {"fast4": ("akhaliq/MOSS-Image-SFT-4-steps", "moss_image_sft_4step_v2.0.safetensors", 1.19, "loras")}},
+    # SnapRef (ArcAnima/SnapRef, 0ppxnhximxr on Hugging Face): reference adapters - a picture of a character (or of
+    # an art style) is read while generating, without training a LoRA.  They are not models ("addon"): the file is
+    # found in its folder and serves every model of the family.  File names, sizes and licenses read 2026-12-06.
+    # SnapRef Moss PRE1 (2026-12-02, base MOSS-Image-Base): the node reads only the character when the picture is
+    # transparent or when isnetis (skytnt/anime-seg, the matting model its training used) and onnxruntime are there.
+    {"id": "snapref_moss_pre1", "addon": "ref", "family": "moss_image", "variant": None,
+     "name": "SnapRef Moss PRE1（MOSS-Image の参照画像用）", "license": "Apache-2.0", "gated": False,
+     "needs_model": "先に MOSS-Image を追加してください。SnapRef Moss は MOSS-Image で使います。",
+     "note": "画像生成の「参照画像」で、MOSS-Image にキャラクターの画像を 1〜4 枚見せて、そのキャラクターを描かせるためのアダプターです"
+             "（LoRA の学習はいりません。プロンプトには場面だけを書きます）。プレビュー版で、キャラクターは画像の絵柄ごと写ります。"
+             "MOSS-Image Base で作られたアダプターです。"
+             "参照画像の背景を取り除くためのモデル（isnetis、0.18GB）と部品（onnxruntime）も一緒に入れます。",
+     "files": {"ref": ("0ppxnhximxr/SnapRef-Moss-PRE1", "snapref_moss_v1_pre1.safetensors", 0.36, "snapref_moss"),
+               "matting": ("skytnt/anime-seg", "isnetis.onnx", 0.18, "snapref_moss")},
+     "needs": {"engines": ["SnapRef-Moss"]}},
+    # SnapRef v2s PRE1 (2026-11-24, base Anima v1.0): v2a stable plus the Style mode (preview).  The weights are a
+    # derivative of the CircleStone model (CircleStone Labs Non-Commercial License v1.2, as Anima itself).
+    {"id": "snapref_v2s_pre1", "addon": "ref", "family": "anima", "variant": None,
+     "name": "SnapRef v2s PRE1（Anima の参照画像用）", "license": "CircleStone Labs Non-Commercial License v1.2（非商用のみ）",
+     "gated": False,
+     "needs_model": "先に Anima を追加してください。SnapRef は Anima で使います。",
+     "note": "画像生成の「参照画像」で、Anima に画像を見せて、そのキャラクター（または画風だけ）を描かせるためのアダプターです"
+             "（LoRA の学習はいりません）。「キャラクターと画風」「キャラクターだけ」「画風だけ」を選べます（「画風だけ」はプレビュー版）。"
+             "Anima base v1.0 で作られたアダプターで、Anima と同じ非商用のライセンスです。",
+     "files": {"ref": ("0ppxnhximxr/snapref-v2s", "snapref_v2s_pre1.safetensors", 0.54, "loras")}},
     {"id": "krea2_raw", "variant": "krea2", "name": "Krea 2 RAW", "license": "Krea 2 の利用条件（モデルのページで確認）", "gated": True,
      "merge": True,
      "note": "Krea 2 の LoRA を学習するためのファイルです（RAW 版の本体と bf16 のテキストエンコーダー）。Hugging Face で利用条件に同意し、"
@@ -497,6 +522,32 @@ def detect_header(hdr: dict, name: str = "") -> dict:
     return res
 
 
+# Reference adapters (SnapRef): a picture is read while generating.  They are loaded by their own ComfyUI nodes, never
+# as a LoRA, and say what they are in the file's metadata: "anima_ref_kv" (format anima_ref_kv/1, SnapRef for Anima,
+# with the modes it was trained for) or "snapref" (format snapref-moss/1, SnapRef Moss).
+REF_MODES = ("cs", "char", "style")   # character and style / character only / style only (SnapRef's names)
+REF_MOSS_FORMATS = ("snapref-moss/1", "snapref-moss-train/1")
+
+
+def ref_adapter(meta: dict) -> dict | None:
+    """What reference adapter a safetensors file is, from its metadata: {"family", "modes", "label"}.  None: not one."""
+    def obj(key):
+        try:
+            v = json.loads((meta or {}).get(key) or "null")
+        except (ValueError, TypeError):
+            return {}
+        return v if isinstance(v, dict) else {}
+    a = obj("anima_ref_kv")
+    if a.get("format") == "anima_ref_kv/1":
+        # the first SnapRef files name no modes: they read the character together with its style
+        modes = [m for m in a.get("modes") or [] if m in REF_MODES] or ["cs"]
+        return {"family": "anima", "modes": modes, "label": "SnapRef（Anima 用）"}
+    m = obj("snapref")
+    if m.get("format") in REF_MOSS_FORMATS:
+        return {"family": "moss_image", "modes": ["cs"], "label": str(m.get("release") or "SnapRef Moss")}
+    return None
+
+
 def detect_lora(path: Path) -> dict:
     """Which model family a LoRA file was made for.  Metadata first (sd-scripts / modelspec), then
     key names.  family=None means unknown: such a LoRA is not rejected, only a sure mismatch is."""
@@ -545,6 +596,10 @@ def detect_lora_header(hdr: dict, name: str = "") -> dict:
     hdr = dict(hdr)
     meta = hdr.pop("__metadata__", {}) or {}
     keys = list(hdr.keys())
+    ref = ref_adapter(meta)
+    if ref:   # not a LoRA: it cannot go into a LoRA row (the library lists it apart; a link to one says what it is)
+        return {"family": ref["family"], "evidence": f"{FAMILY_LABEL.get(ref['family'], ref['family'])} 用の参照アダプター（{ref['label']}）。"
+                "LoRA としては使えません。画像生成の「参照画像」で使います", "ref_adapter": ref}
     arch = (meta.get("modelspec.architecture") or "").lower()
     base = (meta.get("ss_base_model_version") or "").lower()
     if "anima" in arch or "anima" in base or any("llm_adapter" in k for k in keys):
@@ -770,7 +825,8 @@ DIT_FAMILIES = ("anima", "qwen_image", "qwen_image21", "krea2", "zimage", "moss_
 GGUF_FAMILIES = ("qwen_image", "qwen_image21")
 # Folders under models/ that hold model files in the layout this version reads (plus the i2t tool's own folder and
 # unfinished downloads).  Model files in any other folder there are listed with where to move them.
-STANDARD_DIRS = {"checkpoints", "loras", "diffusion_models", "unet", "text_encoders", "clip", "vae", "i2t", "_incoming"}
+STANDARD_DIRS = {"checkpoints", "loras", "diffusion_models", "unet", "text_encoders", "clip", "vae", "i2t", "_incoming",
+                 "snapref_moss"}
 
 
 # Library (scan / repair / auto-register) and Registry both read, change and write settings["models"]:
@@ -836,7 +892,8 @@ class Library:
     headers are read (cached by path/size/mtime), so a scan does not make the UI wait."""
 
     SUBDIRS = {"checkpoints": "checkpoint", "loras": "lora", "Stable-diffusion": "checkpoint", "Lora": "lora",
-               "diffusion_models": "checkpoint", "unet": "checkpoint"}
+               "diffusion_models": "checkpoint", "unet": "checkpoint",
+               "snapref_moss": "ref"}   # where the SnapRef Moss node keeps its adapters in a ComfyUI
     COMPANION_DIRS = {"te": ("text_encoders", "clip"), "vae": ("vae", "VAE"), "train_te": ("text_encoders", "clip"),
                       "train_vae": ("vae", "VAE"), "adapter": ("loras", "Lora"), "fast": ("loras", "Lora"),
                       "fast4": ("loras", "Lora")}
@@ -847,6 +904,7 @@ class Library:
         self._lock = MODELS_LOCK
         self._cache: dict[str, dict] = {}
         self._walks = threading.local()    # folder listings shared inside one scan / repair (see _one_listing)
+        self._refs: list[dict] | None = None   # the reference adapters the last scan found (ref_adapters)
         self._not_found: tuple | None = None   # (the missing files looked for, when): _repair_paths
 
     @contextlib.contextmanager
@@ -891,7 +949,7 @@ class Library:
     @staticmethod
     def default_dirs() -> list[Path]:
         # unet: where ComfyUI users keep GGUF models (read when it exists; scan() creates only the first three)
-        return [config.MODELS_DIR / d for d in ("checkpoints", "loras", "diffusion_models", "unet")]
+        return [config.MODELS_DIR / d for d in ("checkpoints", "loras", "diffusion_models", "unet", "snapref_moss")]
 
     @staticmethod
     def companion_default_dirs() -> list[Path]:
@@ -1153,11 +1211,14 @@ class Library:
                 if f.suffix.lower() == ".gguf":
                     d = {**detect_gguf(f), "is_lora": False, "gguf": True}
                 else:
-                    keys = read_safetensors_header(f).keys()
-                    if is_lora_keys(keys):
-                        d = {**detect_lora(f), "is_lora": True}
+                    hdr = read_safetensors_header(f)
+                    ref = ref_adapter(hdr.get("__metadata__") or {})
+                    if ref:   # a reference adapter (SnapRef): neither a LoRA nor a model (is_lora None keeps it out of both lists)
+                        d = {"family": ref["family"], "evidence": f"参照アダプター（{ref['label']}）", "is_lora": None, "ref_adapter": ref}
+                    elif is_lora_keys(hdr.keys()):
+                        d = {**detect_lora_header(hdr, f.name), "is_lora": True}
                     else:
-                        d = {**detect(f), "is_lora": False}
+                        d = {**detect_header(hdr, f.name), "is_lora": False}
             except Exception as e:   # any malformed header: this file is listed as unreadable, the scan goes on
                 d = {"family": None, "evidence": f"読めません: {e}", "is_lora": None}
             self._cache[key] = d
@@ -1170,7 +1231,7 @@ class Library:
     def _scan(self) -> dict:
         for d in self.default_dirs()[:3] + self.companion_default_dirs():
             d.mkdir(parents=True, exist_ok=True)
-        ckpts, loras, seen = [], [], set()
+        ckpts, loras, refs, seen = [], [], [], set()
         for folder in self._folders():
             if not folder.is_dir():
                 continue
@@ -1183,7 +1244,9 @@ class Library:
                 entry = {"path": str(f), "name": f.stem, "family": info.get("family"), "evidence": info.get("evidence"),
                          "size": info["size"], "folder": str(folder), "note": info.get("note"), "gguf": bool(info.get("gguf")),
                          "fp8": bool(info.get("fp8")), "quantized": bool(info.get("quantized"))}
-                if info["is_lora"]:
+                if info.get("ref_adapter"):   # SnapRef: chosen under 参照画像 of the image page, never as a LoRA
+                    refs.append({**entry, "modes": info["ref_adapter"]["modes"], "label": info["ref_adapter"]["label"]})
+                elif info["is_lora"]:
                     if info.get("edit_format"):   # MOSS-Image edit LoRA: the image page edits the source image with it
                         entry["edit_format"] = info["edit_format"]
                     loras.append(entry)
@@ -1202,11 +1265,42 @@ class Library:
                 kept.setdefault(k, []).append(it)
                 out.append(it)
             return out
-        ckpts, loras = dedupe(ckpts), dedupe(loras)
+        ckpts, loras, refs = dedupe(ckpts), dedupe(loras), dedupe(refs)
+        self._refs = refs
         self._repair_paths(fresh=True)   # before registering, so a moved file is not added again as a new model
         self._repair_companions()
         self._register(ckpts)
-        return {"checkpoints": ckpts, "loras": loras, "misplaced": self.misplaced()}
+        return {"checkpoints": ckpts, "loras": loras, "ref_adapters": refs, "misplaced": self.misplaced()}
+
+    def ref_adapters(self, family: str | None = None) -> list[dict]:
+        """The reference adapters (SnapRef) in the folders this tool reads, those of one model family when given:
+        [{"path", "name", "family", "modes", "label", "size"}], in the folders' order.  As the last scan found them
+        (the image page scans when it opens and on 再読み込み; its form is checked on every keystroke, which must
+        not walk the model folders each time); looked for here only when nothing was scanned yet."""
+        if self._refs is None:
+            out, seen = [], set()
+            with self._one_listing():
+                for folder in self._folders():
+                    if not folder.is_dir():
+                        continue
+                    for f in self._model_files_in(folder):
+                        if f.suffix.lower() != ".safetensors" or str(f).lower() in seen:
+                            continue
+                        seen.add(str(f).lower())
+                        try:
+                            info = self._info(f)
+                        except OSError:
+                            continue
+                        ref = info.get("ref_adapter")
+                        if ref:
+                            out.append({"path": str(f), "name": f.stem, "family": ref["family"], "modes": ref["modes"],
+                                        "label": ref["label"], "size": info["size"]})
+            self._refs = out
+        return [dict(r) for r in self._refs if family is None or r["family"] == family]
+
+    def forget_refs(self) -> None:
+        """The reference adapters are looked for again at the next ref_adapters (one was just fetched)."""
+        self._refs = None
 
     def _register(self, ckpts: list[dict]) -> None:
         """Checkpoints become registry models (an SDXL variant is confirmed later by the user when it

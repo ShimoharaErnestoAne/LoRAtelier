@@ -416,13 +416,22 @@ function iProgress(frac) {
   bar.className = ""; bar.style.width = `${Math.round(frac * 100)}%`; pct.textContent = `${Math.round(frac * 100)}%`;
 }
 
-// VLM steps report an estimate (seconds, from, to): move the bar by time, as the i2t window does
-setInterval(() => {
-  if (!I.est || !I.job || I.paused) return;
-  const [secs, a, b, t0] = I.est;
-  const f = Math.min(1, (Date.now() - t0) / 1000 / Math.max(1, secs));
-  iProgress(a + (b - a) * f * 0.97);
-}, 250);
+// VLM steps report an estimate (seconds, from, to): move the bar by time only while an estimate is active
+let _iEstTimer = null;
+function _iSyncEstTimer() {
+  if (I.est && I.job && !I.paused) {
+    if (_iEstTimer) return;
+    _iEstTimer = setInterval(() => {
+      if (!I.est || !I.job || I.paused) { clearInterval(_iEstTimer); _iEstTimer = null; return; }
+      const [secs, a, b, t0] = I.est;
+      const f = Math.min(1, (Date.now() - t0) / 1000 / Math.max(1, secs));
+      iProgress(a + (b - a) * f * 0.97);
+    }, 250);
+  } else if (_iEstTimer) {
+    clearInterval(_iEstTimer);
+    _iEstTimer = null;
+  }
+}
 
 function iOnJob(m) { if (m.message) iStatus(m.message); }
 
@@ -435,9 +444,9 @@ async function iResync() {
   let st;
   try { st = await api("/api/i2t/job"); } catch (e) { return; }
   if (!I.job || I.job.rid !== rid) return;   // its event came meanwhile
-  if (st.job && st.job.rid === rid) { I.paused = !!st.job.paused; iOnJob(st.job); iUpdateButtons(); return; }   // still running
+  if (st.job && st.job.rid === rid) { I.paused = !!st.job.paused; _iSyncEstTimer(); iOnJob(st.job); iUpdateButtons(); return; }   // still running
   if (st.last_done && st.last_done.rid === rid) { onI2tEvent({ type: "i2t", event: "done", ...st.last_done }); return; }
-  I.job = null; I.est = null; I.paused = false;
+  I.job = null; I.est = null; I.paused = false; _iSyncEstTimer();
   iProgress(0); iUpdateButtons();
   iStatus("処理が終わっていました（結果を確かめられませんでした。もう一度実行してください）");
 }
@@ -451,15 +460,16 @@ function onI2tEvent(m) {
   } else if (m.event === "fraction") {
     iProgress(m.value);
     I.est = m.est ? [m.est[0], m.est[1], m.est[2], Date.now()] : null;
+    _iSyncEstTimer();
   } else if (m.event === "stop_state") {
     if (I.job) I.job.cancellable = m.cancellable;
     iUpdateButtons();
   } else if (m.event === "paused") {   // also when pressed on the job page
-    if (I.job && m.rid === I.job.rid) { I.paused = m.paused; iUpdateButtons(); }
+    if (I.job && m.rid === I.job.rid) { I.paused = m.paused; _iSyncEstTimer(); iUpdateButtons(); }
   } else if (m.event === "done") {
     const op = m.op;
     I.ended = { rid: m.rid, at: Date.now() };
-    I.job = null; I.est = null; I.paused = false;
+    I.job = null; I.est = null; I.paused = false; _iSyncEstTimer();
     iUpdateButtons();
     if (!m.ok) {
       iProgress(0);

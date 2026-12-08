@@ -463,6 +463,10 @@ def build_prompts(kind, outfit_mode, variant, trigger, cls=None, prompt_set=PROM
 
 # ======================================================================== ComfyUI server
 STAGE_SOURCE = "source.txt"   # in each staged folder: the file it was made for (clean_staged)
+# the kinds of model files ComfyUI is shown (folders of data/comfy_models, named in its extra model paths).
+# snapref_moss: the SnapRef Moss node's own adapter folder
+STAGE_KINDS = ("checkpoints", "diffusion_models", "text_encoders", "vae", "loras", "snapref_moss")
+COPY_KINDS = ("loras", "snapref_moss")   # small files: copied where a hard link cannot be made (stage_model)
 _stage_lock = threading.Lock()
 
 
@@ -525,7 +529,117 @@ def _same_copy(dest: Path, src: Path) -> bool:
 ATTENTION_FLAGS = {"pytorch": "--use-pytorch-cross-attention", "split": "--use-split-cross-attention",
                    "quad": "--use-quad-cross-attention", "sage": "--use-sage-attention", "flash": "--use-flash-attention"}
 # the backends that need a package in ComfyUI's environment (not installed by setup)
-ATTENTION_PACKAGES = {"sage": "sageattention", "flash": "flash_attn"}
+ATTENTION_PACKAGES = {"sage": "sageattention", "flash": "flash_attn", "triton": "triton"}
+
+# ComfyUI v0.45+ native --fast performance flags (comfy/cli_args.py PerformanceFeature).
+# Process-wide launch flags: changing them restarts ComfyUI.
+FAST_MODES = {
+    "": [],
+    "fp8": ["--fast", "fp8_matrix_mult", "cublas_ops"],
+    "all": ["--fast"],
+}
+# ComfyUI v0.45+ native EasyCache node (comfy_extras/nodes_easycache.py): skips steps with tiny latent changes.
+EASYCACHE_MODES = {
+    "light": {"reuse_threshold": 0.12, "start_percent": 0.20, "end_percent": 0.90},
+    "balanced": {"reuse_threshold": 0.20, "start_percent": 0.15, "end_percent": 0.95},
+    "fast": {"reuse_threshold": 0.30, "start_percent": 0.10, "end_percent": 0.95},
+}
+COMFY_PERF_DEFAULT = {
+    "attention": "",
+    "fast_mode": "",
+    "easycache": "",
+    "compile": "",
+    "apply_all": True,
+}
+
+
+def comfy_perf() -> dict:
+    """Global ComfyUI acceleration settings stored in settings.json."""
+    raw = config.settings().get("comfy_perf")
+    if not isinstance(raw, dict):
+        return dict(COMFY_PERF_DEFAULT)
+    out = dict(COMFY_PERF_DEFAULT)
+    att = str(raw.get("attention") or "")
+    out["attention"] = att if att in ATTENTION_FLAGS else ""
+    fm = str(raw.get("fast_mode") or "")
+    out["fast_mode"] = fm if fm in FAST_MODES else ""
+    ec = str(raw.get("easycache") or "")
+    out["easycache"] = ec if ec in EASYCACHE_MODES else ""
+    cp = str(raw.get("compile") or "")
+    out["compile"] = "on" if cp == "on" else ""
+    out["apply_all"] = bool(raw.get("apply_all", True))
+    return out
+
+
+def set_comfy_perf(updates: dict) -> dict:
+    """Validate and save global ComfyUI acceleration settings."""
+    cur = comfy_perf()
+    if "attention" in updates:
+        att = str(updates["attention"] or "")
+        if att and att not in ATTENTION_FLAGS:
+            raise ValueError("アテンションの種類が正しくありません")
+        if att in ATTENTION_PACKAGES and not attention_installed().get(att):
+            raise ValueError(f"{att} は ComfyUI の環境に導入されていません")
+        cur["attention"] = att
+    if "fast_mode" in updates:
+        fm = str(updates["fast_mode"] or "")
+        if fm not in FAST_MODES:
+            raise ValueError("ComfyUI --fast の設定が正しくありません")
+        cur["fast_mode"] = fm
+    if "easycache" in updates:
+        ec = str(updates["easycache"] or "")
+        if ec and ec not in EASYCACHE_MODES:
+            raise ValueError("EasyCache の設定が正しくありません")
+        cur["easycache"] = ec
+    if "compile" in updates:
+        cp = str(updates["compile"] or "")
+        if cp not in ("", "on"):
+            raise ValueError("torch.compile の設定が正しくありません")
+        if cp == "on" and not attention_installed().get("triton"):
+            raise ValueError("torch.compile を使うには Triton を導入してください")
+        cur["compile"] = cp
+    if "apply_all" in updates:
+        cur["apply_all"] = bool(updates["apply_all"])
+    config.settings().set("comfy_perf", cur)
+    return cur
+
+
+def effective_perf(for_job: str = "imagegen", override_attention: str = "") -> dict:
+    """Effective ComfyUI acceleration settings for a job ('imagegen', 'generate', 'eval').
+    Returns empty flags when apply_all is off for non-imagegen jobs, and drops attention/compile
+    silently if the required optional package is no longer installed."""
+    p = comfy_perf()
+    use_global = for_job == "imagegen" or p["apply_all"]
+    inst = attention_installed()
+    att = override_attention if override_attention in ATTENTION_FLAGS else (p["attention"] if use_global else "")
+    if att in ATTENTION_PACKAGES and not inst.get(att):
+        att = ""
+    cp = (p["compile"] if use_global else "")
+    if cp == "on" and not inst.get("triton"):
+        cp = ""
+    return {
+        "attention": att,
+        "fast_mode": p["fast_mode"] if use_global else "",
+        "easycache": p["easycache"] if use_global else "",
+        "compile": cp,
+    }
+
+
+def apply_perf_sampling(sampling: dict, for_job: str = "imagegen") -> dict:
+    """Apply global EasyCache / torch.compile defaults to a sampling dict without overriding explicit user choices.
+    EasyCache is skipped automatically for very low-step schedules (< 10 steps) unless explicitly set."""
+    perf = effective_perf(for_job)
+    out = dict(sampling)
+    if not out.get("easycache") and perf["easycache"]:
+        try:
+            steps = int(out.get("steps") or 0)
+        except (TypeError, ValueError):
+            steps = 0
+        if steps == 0 or steps >= 10:
+            out["easycache"] = perf["easycache"]
+    if not out.get("compile") and perf["compile"] == "on":
+        out["compile"] = "on"
+    return out
 
 
 def attention_installed() -> dict[str, bool]:
@@ -556,8 +670,17 @@ class Comfy:
         self._log = None   # comfyui.log, open while the process runs
         self.ppm = False   # ComfyUI-ppm's nodes loaded in the running ComfyUI (set at start)
         self.moss_edit = False   # ComfyUI-Moss-Image-Edit-Native's nodes loaded (set at start)
+        self.ref_anima = False   # ComfyUI-ppm's Anima Reference nodes loaded (参照画像 on Anima; set at start)
+        self.ref_moss = False    # SnapRef Moss's node loaded (参照画像 on MOSS-Image; set at start)
+        self.easycache = False   # ComfyUI built-in EasyCache node available (v0.45+; set at start)
+        self.started_matting = None   # the background-removal model the running process was told of (see _matting)
         self.attention = ""   # the attention backend asked for (ATTENTION_FLAGS key, "": ComfyUI's own choice)
         self.started_attention = ""   # ... and the one the running process was started with
+        self.fast_mode = ""   # ComfyUI --fast mode asked for (FAST_MODES key)
+        self.started_fast_mode = ""   # ... and the one the running process was started with
+        self._next_job: str | None = None   # job scope hint for the next ensure_started() call
+        self._ws: _ProgressSocket | None = None   # reusable /ws connection while ComfyUI is running
+        self._ws_client = uuid.uuid4().hex
         self._uses = 0     # ensure_started() calls: an idle stop armed before the latest use must not stop it
         self._cancels = 0  # cancel_current() calls: a run_prompt that sees this change stops its prompt
 
@@ -604,17 +727,18 @@ class Comfy:
                     note.write_text(str(src), encoding="utf-8")
                 # a file replaced in place (e.g. downloaded again under the same name) is a new file: link again
                 if dest.exists() and not os.path.samefile(dest, src):
-                    if kind == "loras" and _same_copy(dest, src):
+                    if kind in COPY_KINDS and _same_copy(dest, src):
                         return os.path.join(sub, src.name)   # the copy made below on a drive without links
                     dest.unlink()
                 if not dest.exists():
                     try:
                         os.link(src, dest)
                     except OSError:
-                        if kind != "loras":
+                        if kind not in COPY_KINDS:
                             raise
-                        # no hard links on this drive (exFAT, FAT32): a LoRA is small enough to copy, which needs no
-                        # ComfyUI restart and keeps two LoRAs of the same name in different folders apart
+                        # no hard links on this drive (exFAT, FAT32): a LoRA (or a reference adapter) is small enough
+                        # to copy, which needs no ComfyUI restart and keeps two LoRAs of the same name in different
+                        # folders apart
                         tmp = dest.with_name(dest.name + ".part")
                         shutil.copyfile(src, tmp)
                         shutil.copystat(src, tmp)
@@ -626,7 +750,7 @@ class Comfy:
 
     def _write_extra_paths(self):
         lines = ["lorastudio:", f"  base_path: {json.dumps(str(COMFY_MODELS))}"]
-        for k in ("checkpoints", "diffusion_models", "text_encoders", "vae", "loras"):
+        for k in STAGE_KINDS:
             dirs = [str(COMFY_MODELS / k)] + sorted(self.extra_dirs.get(k, []))
             lines.append(f"  {k}: |")
             lines += [f"    {d}" for d in dirs]
@@ -638,20 +762,22 @@ class Comfy:
         with self._lock:
             if self.proc is not None and self.proc.poll() is None:
                 return
-            for k in ("checkpoints", "diffusion_models", "text_encoders", "vae", "loras"):
+            for k in STAGE_KINDS:
                 (COMFY_MODELS / k).mkdir(parents=True, exist_ok=True)
             try:   # here, while no ComfyUI has the files open
                 clean_staged()
             except Exception:
                 pass   # housekeeping only
             extra = self._write_extra_paths()
-            from .addons import MOSS_EDIT, PPM, RGTHREE, ensure_node
-            for name in (PPM, MOSS_EDIT, RGTHREE):
+            from .addons import MOSS_EDIT, PPM, RGTHREE, SNAPREF_MOSS, ensure_node
+            for name in (PPM, MOSS_EDIT, RGTHREE, SNAPREF_MOSS):
                 ensure_node(name)   # put in place on the first start (bundled copy, else a small zip from GitHub); without it, generation goes on as before
             self.started_nodes = self._custom_nodes()
             self.started_extra = {k: set(v) for k, v in self.extra_dirs.items()}
             self.started_attention = self.attention
+            self.started_fast_mode = self.fast_mode
             attn = [ATTENTION_FLAGS[self.attention]] if self.attention in ATTENTION_FLAGS else []
+            fast_args = _fast_flag(self.fast_mode)
             out_dir = config.DATA_DIR / "comfy_output"
             out_dir.mkdir(parents=True, exist_ok=True)
             if not self._port_released():
@@ -663,13 +789,20 @@ class Comfy:
             # COMFYUI_DISABLE_PRODUCT_TIPS: ComfyUI 0.44 writes Comfy-Org product tips to the log otherwise (an env var,
             # not --disable-product-tips, which an older ComfyUI would refuse to start with)
             env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", COMFYUI_DISABLE_PRODUCT_TIPS="1")
+            # SnapRef Moss removes the background of a reference picture with isnetis: only with the file this tool
+            # fetched (おすすめのモデル), never by a download of its own while generating
+            env["SNAPREF_MOSS_NO_DOWNLOAD"] = "1"
+            env.pop("SNAPREF_MOSS_ISNETIS", None)
+            self.started_matting = self._matting()
+            if self.started_matting:
+                env["SNAPREF_MOSS_ISNETIS"] = self.started_matting
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
             self.proc = start_program(
                 "ComfyUI ",
                 [str(config.COMFY_PYTHON), "main.py", "--listen", config.HOST, "--port", str(config.COMFY_PORT),
                  "--disable-auto-launch", "--extra-model-paths-config", str(extra), "--output-directory", str(out_dir),
                  "--input-directory", str(COMFY_INPUT),
-                 "--disable-all-custom-nodes", *self._custom_nodes(), "--preview-method", "none", *attn, *_partner_flag()],
+                 "--disable-all-custom-nodes", *self._custom_nodes(), "--preview-method", "none", *attn, *fast_args, *_partner_flag()],
                 cwd=str(config.COMFY_DIR), stdout=log, stderr=subprocess.STDOUT, env=env, creationflags=flags)
             t0 = time.time()
             while time.time() - t0 < timeout:
@@ -690,6 +823,11 @@ class Comfy:
                     self.moss_edit = "MOSSImageEditTextEncode" in self._get("/object_info/MOSSImageEditTextEncode", timeout=10)
                 except (urllib.error.URLError, OSError, ValueError):
                     self.moss_edit = False
+                for attr, node in (("ref_anima", "AnimaRefPPM"), ("ref_moss", "SnapRefMossAdvanced"), ("easycache", "EasyCache")):   # 参照画像 + EasyCache
+                    try:
+                        setattr(self, attr, node in self._get(f"/object_info/{node}", timeout=10))
+                    except (urllib.error.URLError, OSError, ValueError):
+                        setattr(self, attr, False)
                 return
             raise RuntimeError("ComfyUI の起動がタイムアウトしました")
 
@@ -712,8 +850,16 @@ class Comfy:
     @staticmethod
     def _custom_nodes() -> list[str]:
         """Custom nodes are off, except the optional ones this tool installed (e.g. ComfyUI-GGUF)."""
-        names = [n for n in ("ComfyUI-GGUF", "ComfyUI-ppm", "ComfyUI-Moss-Image-Edit-Native", "rgthree-comfy") if (config.COMFY_DIR / "custom_nodes" / n / "__init__.py").exists()]
+        names = [n for n in ("ComfyUI-GGUF", "ComfyUI-ppm", "ComfyUI-Moss-Image-Edit-Native", "rgthree-comfy", "snapref_moss")
+                 if (config.COMFY_DIR / "custom_nodes" / n / "__init__.py").exists()]
         return ["--whitelist-custom-nodes", *names] if names else []
+
+    @staticmethod
+    def _matting() -> str | None:
+        """isnetis.onnx, the model SnapRef Moss removes a reference picture's background with (its place is given to
+        ComfyUI when it starts): in models/snapref_moss, where おすすめのモデル puts it.  None: not there."""
+        f = config.MODELS_DIR / "snapref_moss" / "isnetis.onnx"
+        return str(f) if f.is_file() else None
 
     def refresh(self):
         """Restart if new extra dirs were added (ComfyUI reads extra paths at startup)."""
@@ -726,16 +872,24 @@ class Comfy:
     def ensure_started(self, attention: str = ""):
         """Start ComfyUI, or keep using the one left running by the previous job.  It is restarted only when
         files were staged from folders it does not know (extra paths and custom nodes are read at startup), or for
-        another attention backend (画像生成 chooses one; every other job uses ComfyUI's own choice)."""
+        another attention / --fast launch setting."""
         with self._lock:
+            for_job = self._next_job or "imagegen"
+            self._next_job = None
+            perf = effective_perf(for_job, override_attention=attention)
+            eff_attn = attention if attention in ATTENTION_FLAGS else perf["attention"]
+            eff_fast = perf["fast_mode"]
             self._uses += 1
             if self._idle:
                 self._idle.cancel()
                 self._idle = None
-            self.attention = attention if attention in ATTENTION_FLAGS else ""
+            self.attention = eff_attn
+            self.fast_mode = eff_fast
         if self.running() and ({k: set(v) for k, v in self.extra_dirs.items()} != self.started_extra
                                or getattr(self, "started_nodes", None) != self._custom_nodes()
-                               or self.started_attention != self.attention):
+                               or self.started_attention != self.attention
+                               or self.started_fast_mode != self.fast_mode
+                               or self.started_matting != self._matting()):   # the background-removal model arrived
             self.refresh()
         else:
             self.start()
@@ -804,6 +958,7 @@ class Comfy:
             self._stop_locked()
 
     def _stop_locked(self):
+        self._close_ws()
         if self.proc is not None and self.proc.poll() is None:
             try:
                 self._post("/free", {"unload_models": True, "free_memory": True}, timeout=5)
@@ -844,37 +999,91 @@ class Comfy:
             return False
         return not any(item[1] == pid for item in q.get("queue_pending", [])) and pid not in self._get(f"/history/{pid}", timeout=5)
 
-    def run_prompt(self, graph: dict, timeout=900, on_progress=None) -> list[dict]:
-        """Queue a graph and wait for its images.  on_progress(step, steps) is called with the sampler's steps
-        as ComfyUI reports them (its websocket); without the socket the run works the same, just without steps."""
-        client = uuid.uuid4().hex
-        cancels = self._cancels
-        sock = None
-        if on_progress:
-            try:
-                sock = _ProgressSocket(config.HOST, config.COMFY_PORT, client, on_progress)
-            except OSError:
-                sock = None
-        try:
-            return self._run_prompt(graph, client, timeout, sock, cancels)
-        finally:
-            if sock:
-                sock.close()
+    def _close_ws(self):
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            ws.close()
 
-    def _run_prompt(self, graph: dict, client: str, timeout, sock, cancels: int | None = None) -> list[dict]:
-        graph = fresh_save_prefixes(graph)
-        # a slow PC (a model read from an HDD, memory swapped out) can leave ComfyUI's server unanswered for a while:
-        # one look that is not answered in time is not a failure while the process lives (the whole run has `timeout`)
+    def _acquire_ws(self, on_progress) -> tuple[_ProgressSocket | None, str]:
+        """Reuse one /ws connection across prompts while ComfyUI runs (avoids per-image handshake overhead
+        and gives instant completion events even when on_progress is None, e.g. evaluation / material gen)."""
+        if not self.running() and on_progress is None:
+            return None, uuid.uuid4().hex
+        ws = self._ws
+        if ws is not None and ws.alive():
+            ws.prepare(on_progress)
+            return ws, self._ws_client
+        self._close_ws()
+        client = uuid.uuid4().hex
         try:
-            res = self._post("/prompt", {"prompt": graph, "client_id": client}, timeout=180)
+            ws = _ProgressSocket(config.HOST, config.COMFY_PORT, client, on_progress)
+        except OSError:
+            return None, client
+        self._ws = ws
+        self._ws_client = client
+        return ws, client
+
+    def queue_prompt(self, graph: dict, client_id: str | None = None) -> str:
+        """Submit a graph to ComfyUI's queue and return its prompt_id immediately (for pipelining)."""
+        graph = fresh_save_prefixes(graph)
+        cid = client_id or self._ws_client
+        try:
+            res = self._post("/prompt", {"prompt": graph, "client_id": cid}, timeout=180)
         except (TimeoutError, socket.timeout):
             raise RuntimeError("ComfyUI が 3 分間応答しませんでした（PC の負荷が高いか、メモリーが足りない可能性があります）") from None
         if "error" in res:
             raise RuntimeError(f"ComfyUI がワークフローを拒否しました: {json.dumps(res)[:400]}")
-        pid = res["prompt_id"]
+        return res["prompt_id"]
+
+    def discard_prompt(self, pid: str | None) -> None:
+        """Best-effort removal/interruption of a pre-queued prompt on cancellation or error."""
+        if not pid:
+            return
+        try:
+            self._stop_prompt(pid)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    def wait_prompt(self, pid: str, timeout=900, on_progress=None, cancels: int | None = None,
+                    sock: _ProgressSocket | None = None) -> list[dict]:
+        """Wait for a prompt already queued with queue_prompt()."""
+        if cancels is None:
+            cancels = self._cancels
+        if sock is None:
+            sock, _ = self._acquire_ws(on_progress)
+        else:
+            sock.prepare(on_progress)
+        try:
+            if sock:
+                sock.bind(pid)
+            return self._wait_prompt(pid, timeout, sock, cancels)
+        finally:
+            if sock:
+                sock.detach()
+
+    def run_prompt(self, graph: dict, timeout=900, on_progress=None) -> list[dict]:
+        """Queue a graph and wait for its images.  on_progress(step, steps) is called with the sampler's steps
+        as ComfyUI reports them (its websocket); without the socket the run works the same, just without steps."""
+        cancels = self._cancels
+        sock, client = self._acquire_ws(on_progress)
+        try:
+            return self._run_prompt(graph, client, timeout, sock, cancels)
+        finally:
+            if sock:
+                sock.detach()
+
+    def _run_prompt(self, graph: dict, client: str, timeout, sock, cancels: int | None = None) -> list[dict]:
+        pid = self.queue_prompt(graph, client_id=client)
         if sock:
-            sock.done.clear()
-            sock.prompt_id = pid
+            if hasattr(sock, "bind"):
+                sock.bind(pid)
+            else:
+                sock.done.clear()
+                sock.prompt_id = pid
+        return self._wait_prompt(pid, timeout, sock, cancels)
+
+    def _wait_prompt(self, pid: str, timeout, sock, cancels: int | None = None) -> list[dict]:
         t0 = time.time()
         if sock:
             sock.last = t0
@@ -976,11 +1185,12 @@ class _ProgressSocket:
     """Receive-only websocket client for ComfyUI's /ws (stdlib only): calls on_progress(step, steps) for the
     "progress" messages of one prompt.  Runs in its own thread; any error just ends the progress reports."""
 
-    def __init__(self, host: str, port: int, client_id: str, on_progress):
+    def __init__(self, host: str, port: int, client_id: str, on_progress=None):
         self.prompt_id: str | None = None
         self.last = time.time()         # when the last news of the prompt came (run_prompt's time limit counts from it)
         self.done = threading.Event()   # the prompt ended (ok, error or interrupted): its history is ready to read
         self._cb = on_progress
+        self._done_pids: set[str] = set()   # prompt_ids whose completion arrived before bind() (pipelined prompts)
         self._s = socket.create_connection((host, port), timeout=5)
         key = base64.b64encode(os.urandom(16)).decode()
         self._s.sendall((f"GET /ws?clientId={client_id} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
@@ -996,7 +1206,29 @@ class _ProgressSocket:
         self._buf = head.split(b"\r\n\r\n", 1)[1]
         self._s.settimeout(None)
         self._closed = False
+        self._alive = True
         threading.Thread(target=self._loop, daemon=True, name="comfy-ws").start()
+
+    def alive(self) -> bool:
+        return self._alive and not self._closed
+
+    def prepare(self, on_progress=None):
+        self.prompt_id = None
+        self._cb = on_progress
+        self.done.clear()
+        self.last = time.time()
+
+    def bind(self, prompt_id: str):
+        self.prompt_id = prompt_id
+        self.last = time.time()
+        if prompt_id in self._done_pids:
+            self._done_pids.discard(prompt_id)
+            self.done.set()
+
+    def detach(self):
+        self.prompt_id = None
+        self._cb = None
+        self.done.clear()
 
     def _read(self, n: int) -> bytes:
         while len(self._buf) < n:
@@ -1042,19 +1274,31 @@ class _ProgressSocket:
                 if self.prompt_id and (d.get("prompt_id") == self.prompt_id or m.get("type") == "progress"):
                     self.last = time.time()   # a node started / ended or a step was done: ComfyUI is working on it
                 if m.get("type") == "progress" and self.prompt_id and d.get("prompt_id") in (None, self.prompt_id):
-                    try:
-                        self._cb(int(d.get("value") or 0), int(d.get("max") or 0))
-                    except Exception:   # noqa: BLE001 - a failing progress report must not end the end-of-prompt signal
-                        pass
-                elif self.prompt_id and d.get("prompt_id") == self.prompt_id and (
+                    cb = self._cb
+                    if cb:
+                        try:
+                            cb(int(d.get("value") or 0), int(d.get("max") or 0))
+                        except Exception:   # noqa: BLE001 - a failing progress report must not end the end-of-prompt signal
+                            pass
+                elif d.get("prompt_id") and (
                         m.get("type") in ("execution_success", "execution_error", "execution_interrupted")
                         or (m.get("type") == "executing" and d.get("node") is None)):
-                    self.done.set()
+                    dpid = d["prompt_id"]
+                    if dpid == self.prompt_id:
+                        self.done.set()
+                    else:
+                        if len(self._done_pids) > 64:
+                            self._done_pids.clear()
+                        self._done_pids.add(dpid)
         except (OSError, ValueError):
             pass
+        finally:
+            self._alive = False
+            self.done.set()
 
     def close(self):
         self._closed = True
+        self._alive = False
         try:
             self._s.close()
         except OSError:
@@ -1072,6 +1316,18 @@ def _rotate_log(path: Path, limit: int = LOG_KEEP_BYTES) -> None:
             os.replace(path, path.with_name(path.name + ".old"))
     except OSError:
         pass   # no log yet, or held by another program: appended to as before
+
+
+def _fast_flag(mode: str) -> list[str]:
+    """--fast flags for ComfyUI v0.45+ (skipped cleanly on older ComfyUI versions that do not know --fast)."""
+    args = FAST_MODES.get(mode or "", [])
+    if not args:
+        return []
+    try:
+        text = (config.COMFY_DIR / "comfy" / "cli_args.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return list(args) if '"--fast"' in text else []
 
 
 def _partner_flag() -> list[str]:
@@ -1125,6 +1381,52 @@ def latent_class(fam: str) -> str:
 
 NEGPIP_FAMILIES = ("sdxl", "anima", "moss_image")   # ComfyUI-ppm CLIPNegPip
 COUPLE_FAMILIES = ("sdxl", "anima")                  # ComfyUI-ppm AttentionCouplePPM
+# 参照画像 (SnapRef: a picture of a character, or of an art style, is read while generating; no LoRA is trained).
+# Anima: ComfyUI-ppm's Anima Reference (PPM), which reads the SnapRef adapters; MOSS-Image: SnapRef Moss (Advanced)
+REF_FAMILIES = ("anima", "moss_image")
+REF_MODE_NAMES = {"cs": "character and style", "char": "character", "style": "style"}   # AnimaRefPPM's "mode"
+REF_MOSS_MAX = 4   # pictures the SnapRef Moss node takes
+
+
+def _ref_nodes_moss(g: dict, ref: dict, model_ref: list, vae_ref: list) -> list:
+    """SnapRef Moss (Advanced) on the model: each picture with its weight; LoadImage's mask (the transparent part
+    of a PNG) tells the node what is not character.  -> the model output."""
+    ins = {"model": model_ref, "vae": vae_ref, "adapter": ref["adapter"], "strength": float(ref.get("strength", 1.0)),
+           "fidelity": float(ref.get("fidelity", 1.0)), "background": "auto"}
+    for k, im in enumerate(ref["images"][:REF_MOSS_MAX], 1):
+        g[f"9a{k}"] = {"class_type": "LoadImage", "inputs": {"image": im["image"]}}
+        ins[f"image_{k}"], ins[f"mask_{k}"], ins[f"weight_{k}"] = [f"9a{k}", 0], [f"9a{k}", 1], float(im.get("weight", 1.0))
+    g["9"] = {"class_type": "SnapRefMossAdvanced", "inputs": ins}
+    return ["9", 0]
+
+
+def _ref_nodes_anima(g: dict, ref: dict, model_ref: list, clip_ref: list, vae_ref: list, pos: list, neg: list) -> tuple:
+    """ComfyUI-ppm's Anima Reference (PPM) with a SnapRef adapter: the pictures chained through Reference Cond (PPM),
+    each at its weight times the overall strength (1 = as trained), the node's own defaults for the rest.  Fidelity
+    below 1 goes through Anima Reference Guidance (PPM): the negative pass reads the pictures too.
+    -> (model, positive, negative)."""
+    strength, prev = float(ref.get("strength", 1.0)), None
+    for k, im in enumerate(ref["images"], 1):
+        g[f"9a{k}"] = {"class_type": "LoadImage", "inputs": {"image": im["image"]}}
+        rc = {"image": [f"9a{k}", 0], "strength": round(max(0.01, min(3.0, float(im.get("weight", 1.0)) * strength)), 4), "caption": ""}
+        if prev:
+            rc["ppm_ref_cond"] = prev
+        g[f"9r{k}"] = {"class_type": "ReferenceCondPPM", "inputs": rc}
+        prev = [f"9r{k}", 0]
+    g["9"] = {"class_type": "AnimaRefPPM", "inputs": {
+        "model": model_ref, "positive": pos, "negative": neg, "clip": clip_ref, "vae": vae_ref, "ppm_ref_cond": prev,
+        "lora_name": ref["adapter"], "strength_model": 1.0, "strength_tgt": 1.0,
+        "mode": REF_MODE_NAMES.get(ref.get("mode"), REF_MODE_NAMES["cs"]), "ref_strength_gain": 0.0, "ref_megapixels": 0.0,
+        "multi_layout": "separate", "strength_norm": "reference count", "start_percent": 0.0, "end_percent": 1.0,
+        "block_list": "", "ref_caption": ""}}
+    out = (["9", 0], ["9", 1], ["9", 2])
+    fidelity = float(ref.get("fidelity", 1.0))
+    if fidelity < 1.0:
+        g["9g"] = {"class_type": "AnimaRefGuidancePPM", "inputs": {
+            "model": out[0], "positive": out[1], "negative": out[2], "ref_guidance": 1.0, "fidelity": max(0.0, fidelity),
+            "correction": "none", "multiplier": 0.7, "start_percent": 0.0, "end_percent": 1.0}}
+        out = (["9g", 0], ["9g", 1], ["9g", 2])
+    return out
 _NEG_WEIGHT = re.compile(r":\s*-\s*\d")                                  # (word:-1)
 _ANY_WEIGHT = re.compile(r"\([^()]*:\s*-?\d+(?:\.\d+)?\s*\)")           # (word:1.2)
 
@@ -1138,7 +1440,7 @@ def wants_negpip(fam: str, prompt: str, negative: str) -> bool:
 
 def build_t2i(model: dict, staged: dict, loras: list[tuple[str, float]], prompt: str, negative: str, seed: int,
               width: int, height: int, sampling: dict, prefix: str, lora_clip: bool = False, init: dict | None = None,
-              regions: list[str] | None = None) -> dict:
+              regions: list[str] | None = None, ref: dict | None = None, batch_size: int = 1) -> dict:
     """Text-to-image graph for every supported family.  staged: names ComfyUI knows the files by
     (stage_files).  lora_clip: also apply the LoRAs to the text encoder (SDXL character LoRAs used
     for material generation); evaluation LoRAs are UNet-only.  init: {"image": name in ComfyUI's input
@@ -1147,6 +1449,10 @@ def build_t2i(model: dict, staged: dict, loras: list[tuple[str, float]], prompt:
     MOSSImageEditTextEncode in that LoRA's layout, its edit_format); the output takes the image's size (about 1 MP).
     regions: [left, right] prompts drawn on each half (ComfyUI-ppm Attention Couple, SDXL / Anima).
     sampling["rescale"] == "on": RescaleCFGPost against blown-out colours at high CFG (ComfyUI-ppm).
+    ref (参照画像, Anima / MOSS-Image): {"adapter": the SnapRef adapter as ComfyUI knows it, "images": [{"image": name in
+    ComfyUI's input folder, "weight"}], "mode": "cs" / "char" / "style" (Anima), "strength", "fidelity"}.  The caller
+    gives it only when the nodes are loaded.  With it the left / right prompts are left out (Anima); when a MOSS-Image
+    edit LoRA edits the source image, the pictures are left out (the node refuses ComfyUI's own reference latents).
     The ComfyUI-ppm nodes are used only when they loaded in the running ComfyUI (staged["ppm"] overrides, for tests).
     MiniMax H3-Image: the prompt, the size and (with init) the source image go into ComfyUI's MiniMaxH3ImageConditioning,
     which also makes the latent.  A source image is always edited as the prompt says (<Picture 1>), at the image's own
@@ -1155,6 +1461,8 @@ def build_t2i(model: dict, staged: dict, loras: list[tuple[str, float]], prompt:
     if fam == "h3_image":
         return _build_h3(staged, loras, prompt, seed, width, height, sampling, prefix, init)
     edit = (init or {}).get("edit") if fam == "moss_image" else None
+    ref = ref if ref and ref.get("images") and ref.get("adapter") and fam in REF_FAMILIES and not edit \
+        and float(ref.get("strength", 1.0)) > 0 else None
     g = {}
     if fam == "sdxl":
         g["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": staged["ckpt"]}}
@@ -1200,12 +1508,15 @@ def build_t2i(model: dict, staged: dict, loras: list[tuple[str, float]], prompt:
     if sampling.get("shift"):
         g["1s"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_ref, "shift": float(sampling["shift"])}}
         model_ref = ["1s", 0]
-    if fam == "moss_image" and (edit or model.get("variant") == "moss_image_base"):
+    if ref and fam == "moss_image":   # after the LoRAs (the node reads the pictures with the model as it will sample)
+        model_ref = _ref_nodes_moss(g, ref, model_ref, vae_ref)
+    if fam == "moss_image" and (edit or ref or model.get("variant") == "moss_image_base"):
         # skip-layer guidance as in the Base template (SkipLayerGuidanceDiTSimple, block 22, first half of the steps);
-        # editing: all the steps, as in ComfyUI-Moss-Image-Edit-Native's workflows (SFT and Base)
+        # editing: all the steps, as in ComfyUI-Moss-Image-Edit-Native's workflows (SFT and Base); reference pictures:
+        # all the steps too, as SnapRef Moss was evaluated (its workflows)
         g["1g"] = {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {"model": model_ref, "double_layers": "",
                                                                          "single_layers": "22", "start_percent": 0.0,
-                                                                         "end_percent": 1.0 if edit else 0.5}}
+                                                                         "end_percent": 1.0 if edit or ref else 0.5}}
         model_ref = ["1g", 0]
     if edit:   # the instruction and the source image together; the empty latent comes out of it at the image's size
         g["5a"] = {"class_type": "LoadImage", "inputs": {"image": init["image"]}}
@@ -1230,8 +1541,10 @@ def build_t2i(model: dict, staged: dict, loras: list[tuple[str, float]], prompt:
                                                          "height": height, "crop": "center"}}
         g["5"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["5b", 0], "vae": vae_ref}}
     else:
-        g["5"] = {"class_type": latent_cls, "inputs": {"width": width, "height": height, "batch_size": 1}}
-    if ppm and fam in COUPLE_FAMILIES and regions and any(r.strip() for r in regions):
+        g["5"] = {"class_type": latent_cls, "inputs": {"width": width, "height": height, "batch_size": max(1, int(batch_size or 1))}}
+    if ref and fam == "anima":   # the model and both conditionings go through the reference node
+        model_ref, pos, neg = _ref_nodes_anima(g, ref, model_ref, clip_ref, vae_ref, pos, neg)
+    if ppm and fam in COUPLE_FAMILIES and regions and any(r.strip() for r in regions) and not (ref and fam == "anima"):
         # the whole prompt over the whole image (weight 0.6) and each half's own prompt on it (0.4), as in
         # ComfyUI-ppm's example workflow "attention_couple_with_global_prompt"
         couple = {"model": model_ref, "base_cond": pos}
@@ -1251,6 +1564,16 @@ def build_t2i(model: dict, staged: dict, loras: list[tuple[str, float]], prompt:
         g["5s"] = {"class_type": "RescaleCFGPost", "inputs": {"model": model_ref, "multiplier": 0.7, "alt_mode": False,
                                                               "sigma_start": -1.0, "sigma_end": -1.0}}
         model_ref = ["5s", 0]
+    ec = EASYCACHE_MODES.get(sampling.get("easycache") or "")
+    if ec and staged.get("easycache", (not comfy.running()) or comfy.easycache):
+        # ComfyUI v0.45+ built-in EasyCache (nodes_easycache.py): skips steps with minimal latent change
+        g["5ec"] = {"class_type": "EasyCache", "inputs": {"model": model_ref, **ec, "verbose": False}}
+        model_ref = ["5ec", 0]
+    if sampling.get("compile") == "on":
+        # ComfyUI built-in TorchCompileModel (nodes_torch_compile.py): JIT compiles the model with Triton/Inductor
+        # (first image compiles; subsequent images of the same shape run faster)
+        g["5tc"] = {"class_type": "TorchCompileModel", "inputs": {"model": model_ref, "backend": "inductor"}}
+        model_ref = ["5tc", 0]
     g["6"] = {"class_type": "KSampler", "inputs": {"model": model_ref, "seed": int(seed), "steps": int(sampling["steps"]),
                                                    "cfg": float(sampling["cfg"]), "sampler_name": sampling["sampler"],
                                                    "scheduler": sampling["scheduler"], "positive": pos, "negative": neg,
@@ -1279,6 +1602,13 @@ def _build_h3(staged: dict, loras: list[tuple[str, float]], prompt: str, seed: i
         cond.update({"images.image_1": ["5a", 0], "width": 0, "height": 0})
     g["3"] = {"class_type": "MiniMaxH3ImageConditioning", "inputs": cond}
     g["4"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["3", 0]}}
+    ec = EASYCACHE_MODES.get(sampling.get("easycache") or "")
+    if ec and staged.get("easycache", (not comfy.running()) or comfy.easycache):
+        g["5ec"] = {"class_type": "EasyCache", "inputs": {"model": model_ref, **ec, "verbose": False}}
+        model_ref = ["5ec", 0]
+    if sampling.get("compile") == "on":
+        g["5tc"] = {"class_type": "TorchCompileModel", "inputs": {"model": model_ref, "backend": "inductor"}}
+        model_ref = ["5tc", 0]
     g["6"] = {"class_type": "KSampler", "inputs": {"model": model_ref, "seed": int(seed), "steps": int(sampling["steps"]),
                                                    "cfg": float(sampling["cfg"]), "sampler_name": sampling["sampler"],
                                                    "scheduler": sampling["scheduler"], "positive": ["3", 0], "negative": ["4", 0],
@@ -1295,7 +1625,7 @@ def _h3_side(v: int) -> int:
 
 def graph_for(model: dict, lora_name: str | None, strength: float, prompt: str, negative: str, seed: int,
               width: int, height: int, prefix: str, eval_model: dict) -> dict:
-    s = sampling_for(model, eval_model)
+    s = apply_perf_sampling(sampling_for(model, eval_model), for_job="eval")
     if model["family"] == "sdxl" and model["variant"] == "pony":
         s["clip_skip"] = 2
     return build_t2i(model, eval_model, [(lora_name, strength)] if lora_name else [], prompt, negative, seed,
@@ -1392,7 +1722,7 @@ def default_spec(project, run: dict) -> dict:
     """Initial comparison: limited on purpose (base + up to 3 checkpoints, strength 1.0, 2 seeds,
     4 prompts, 6 for styles).  More can be added from the results screen."""
     ckpts = [c for c in project.checkpoints(run["id"]) if c["kind"] == "lora"]
-    steps = sorted({c["step"] for c in ckpts if c["step"]})
+    steps = sorted({c["step"] for c in ckpts if c["step"] is not None and c["step"] > 0})
     picks = []
     if steps:
         picks = sorted({steps[len(steps) // 2 - 1] if len(steps) > 1 else steps[0], steps[(len(steps) * 3) // 4 - 1] if len(steps) > 2 else steps[-1]})
@@ -1579,7 +1909,7 @@ def run_eval(project, run_id: int, eval_id: int, progress_cb=None):
     prestart = threading.Thread(target=_start_quietly, daemon=True, name="comfy-prestart")
     prestart.start()
     # LoRA files into ComfyUI's lora folder, converted when the family needs it
-    ckpts = {c["step"] if c["step"] else "final": c for c in project.checkpoints(run_id) if c["kind"] == "lora"}
+    ckpts = {c["step"] if c["step"] is not None else "final": c for c in project.checkpoints(run_id) if c["kind"] == "lora"}
     lora_names = {}
     wanted = list(spec["checkpoints"]) + (list(spec.get("extra_checkpoints") or ["final"]) if extras else [])
     try:
@@ -1667,6 +1997,7 @@ class _CancelCheck:
 
 def _start_quietly():
     try:
+        comfy._next_job = "eval"
         comfy.ensure_started()
     except Exception:
         pass
@@ -1678,7 +2009,7 @@ def comfy_stuck(exc: Exception) -> bool:
     return isinstance(exc, OSError) or any(w in s for w in ("タイムアウト", "応答しません", "ComfyUI が終了"))
 
 
-def _run_retrying(graph: dict) -> list[dict]:
+def _run_retrying(graph: dict, for_job: str = "eval") -> list[dict]:
     """One comparison image.  When ComfyUI hangs or ends partway through a long comparison (seen on another PC at the
     27th image), it is started again and the image is made once more; the images made before stay."""
     try:
@@ -1687,6 +2018,7 @@ def _run_retrying(graph: dict) -> list[dict]:
         if not comfy_stuck(e):
             raise
     comfy.stop()
+    comfy._next_job = for_job
     comfy.ensure_started()
     return comfy.run_prompt(graph)
 
@@ -1700,6 +2032,7 @@ def strength_tag(strength: float) -> str:
 def _run_eval_images(project, run_id, eval_id, progress_cb, run, snap, spec, model, fam, out_dir, em, lora_names, worker,
                      extras=(), notes=()):
     t_begin = time.time()
+    comfy._next_job = "eval"
     comfy.ensure_started()
     if progress_cb:   # a stop pressed while ComfyUI was starting: before the first image is drawn, not after it
         progress_cb(0, _eval_total(spec, lora_names, len(extras)), None)
@@ -1713,40 +2046,69 @@ def _run_eval_images(project, run_id, eval_id, progress_cb, run, snap, spec, mod
         mcols = base_col + [(k, lora_names[str(k)], s) for k in spec.get("extra_checkpoints") or ["final"]
                             if str(k) in lora_names for s in spec["strengths"]]
         targets.append((m["id"], m, mem, mcols, _negative_for(m["variant"], snap)))
-    total = sum(len(t[3]) for t in targets) * len(spec["prompts"]) * len(spec["seeds"])
+    # model outermost (switching it loads another checkpoint), then the prompt (its text encoding is reused), then one
+    # column after another: switching the LoRA or its strength patches the model again, which on an offloaded large
+    # model moves weights each time
+    prefix = f"lorastudio_{project.id[:20]}_r{run_id}_e{eval_id}"
+    plan = [
+        (j, mid, m, mem, pi, prompt if mid is None else prompt_for_model(prompt, model["variant"], m["variant"]),
+         neg, ck, lora, strength, seed)
+        for j, (mid, m, mem, mcols, neg) in enumerate(targets)
+        for pi, prompt in enumerate(spec["prompts"])
+        for ck, lora, strength in mcols
+        for seed in spec["seeds"]
+    ]
+    total = len(plan)
     results, warnings = [], []
     log0 = comfy.log_size()
     done = 0
     t0 = time.time()
-    # model outermost (switching it loads another checkpoint), then the prompt (its text encoding is reused), then one
-    # column after another: switching the LoRA or its strength patches the model again, which on an offloaded large
-    # model moves weights each time
-    for j, (mid, m, mem, mcols, neg) in enumerate(targets):
-        for pi, prompt in enumerate(spec["prompts"]):
-            text = prompt if mid is None else prompt_for_model(prompt, model["variant"], m["variant"])
-            for ck, lora, strength in mcols:
-                for seed in spec["seeds"]:
-                    prefix = f"lorastudio_{project.id[:20]}_r{run_id}_e{eval_id}"
-                    g = graph_for(m, lora, strength, text, neg, seed + pi, spec["width"], spec["height"], prefix, mem)
+    pipeline = comfy.running() and "run_prompt" not in comfy.__dict__
+    queued_pid: str | None = None
+    try:
+        for idx, (j, mid, m, mem, pi, text, neg, ck, lora, strength, seed) in enumerate(plan):
+            g = graph_for(m, lora, strength, text, neg, seed + pi, spec["width"], spec["height"], prefix, mem)
+            try:
+                if queued_pid is not None:
+                    pid, queued_pid = queued_pid, None
                     try:
-                        imgs = _run_retrying(g)
-                    except Exception:
-                        # a stop interrupts the image being drawn (ComfyUI reports it as an error): the progress
-                        # callback raises the cancel, so it is shown as stopped, not failed, and ComfyUI is kept
-                        if progress_cb:
-                            progress_cb(done, total, None)
-                        raise
-                    name = f"p{pi}_s{seed}_{ck}_{strength_tag(strength)}" + (f"_m{j}" if mid else "") + ".png"
-                    take_output(imgs[0], out_dir / name)
-                    results.append({"prompt": pi, "seed": seed, "seed_used": seed + pi, "ckpt": ck, "strength": strength, "file": name,
-                                    **({"model": mid} if mid else {})})
-                    done += 1
-                    # recorded before the progress callback, which raises when the user cancelled: the finished image stays
-                    project.q("UPDATE evals SET results=? WHERE id=?", (json.dumps({"images": results}), eval_id))
-                    bus.publish("eval", project=project.id, run=run_id, eval=eval_id, status="running", done=done, total=total)
-                    if progress_cb:
-                        el = time.time() - t0
-                        progress_cb(done, total, int(el / done * (total - done)) if done >= 2 else None)
+                        imgs = comfy.wait_prompt(pid)
+                    except Exception as e:
+                        if not comfy_stuck(e):
+                            raise
+                        comfy.stop()
+                        comfy._next_job = "eval"
+                        comfy.ensure_started()
+                        imgs = comfy.run_prompt(g)
+                else:
+                    imgs = _run_retrying(g, for_job="eval")
+            except Exception:
+                # a stop interrupts the image being drawn (ComfyUI reports it as an error): the progress
+                # callback raises the cancel, so it is shown as stopped, not failed, and ComfyUI is kept
+                if progress_cb:
+                    progress_cb(done, total, None)
+                raise
+            # Overlap the next image's ComfyUI execution with local file move + DB write + SSE publish
+            if pipeline and idx + 1 < total:
+                _, _, nm, nmem, npi, ntext, nneg, _, nlora, nstr, nseed = plan[idx + 1]
+                try:
+                    g_next = graph_for(nm, nlora, nstr, ntext, nneg, nseed + npi, spec["width"], spec["height"], prefix, nmem)
+                    queued_pid = comfy.queue_prompt(g_next)
+                except Exception:
+                    queued_pid = None
+            name = f"p{pi}_s{seed}_{ck}_{strength_tag(strength)}" + (f"_m{j}" if mid else "") + ".png"
+            take_output(imgs[0], out_dir / name)
+            results.append({"prompt": pi, "seed": seed, "seed_used": seed + pi, "ckpt": ck, "strength": strength, "file": name,
+                            **({"model": mid} if mid else {})})
+            done += 1
+            # recorded before the progress callback, which raises when the user cancelled: the finished image stays
+            project.q("UPDATE evals SET results=? WHERE id=?", (json.dumps({"images": results}), eval_id))
+            bus.publish("eval", project=project.id, run=run_id, eval=eval_id, status="running", done=done, total=total)
+            if progress_cb:
+                el = time.time() - t0
+                progress_cb(done, total, int(el / done * (total - done)) if done >= 2 else None)
+    finally:
+        comfy.discard_prompt(queued_pid)
     warnings = comfy.lora_warnings(log0)
     comfy.park()  # free VRAM for scoring / training
 
@@ -1873,7 +2235,7 @@ def recommend(kind: str, images: list[dict], scores: dict) -> dict | None:
     better = (lambda r: r["score"]) if kind == "character" else (lambda r: -r["score"])
     best_v = min(better(r) for r in cands)
     near = [r for r in cands if better(r) - best_v <= 0.01]
-    step = lambda r: float("inf") if r["ckpt"] == "final" else float(r["ckpt"])
+    step = lambda r: float("inf") if r["ckpt"] == "final" else (1e15 + abs(float(r["ckpt"])) if str(r["ckpt"]).startswith("-") else float(r["ckpt"]))
     pick = min(near, key=lambda r: (r["copy"] if r["copy"] is not None else 0, step(r), abs(r["strength"] - 1.0)))
     reasons, weak = [], False
     if kind == "character":
@@ -1928,7 +2290,7 @@ def _recommend_enhance(images: list[dict], scores: dict) -> dict | None:
     cands = [r for r in rows if r["ckpt"] != "base" and r["strength"] > 0]
     if not base or not cands:
         return None
-    step = lambda r: float("inf") if r["ckpt"] == "final" else float(r["ckpt"])
+    step = lambda r: float("inf") if r["ckpt"] == "final" else (1e15 + abs(float(r["ckpt"])) if str(r["ckpt"]).startswith("-") else float(r["ckpt"]))
     gains = {id(r): r["score"] - base["score"] for r in cands}
     top = max(gains.values())
     weak = top < max(0.002, abs(base["score"]) * 0.05)

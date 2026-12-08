@@ -77,14 +77,20 @@ def test_anima_runs_go_through_the_bridge():
 
 
 CHECK = r"""
-import sys
+import json, struct, sys
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, sys.argv[2])
 import anima_blocks
 anima_blocks.install()
 anima_blocks.install()   # twice: still one wrapper
 from library import anima_models, anima_utils
-anima_utils.load_safetensors_with_lora_and_fp8 = lambda **kw: {}
+def _fake_load(**kw):
+    with open(kw["model_files"], "rb") as f:
+        hdr = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    hooks = kw.get("weight_transform_hooks")
+    rename = getattr(hooks, "rename_hook", None)
+    return {(rename(k) if rename else k): None for k in hdr if k != "__metadata__"}
+anima_utils.load_safetensors_with_lora_and_fp8 = _fake_load
 anima_models.Anima.load_state_dict = lambda self, sd, strict=False, assign=False: ([], [])
 out = []
 for path in sys.argv[3:]:
@@ -105,4 +111,4 @@ def test_engine_builds_the_file_block_count(tmp_path):
                        cwd=ENGINE, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     assert r.returncode == 0, r.stderr[-2000:]
     assert r.stdout.strip().splitlines()[-1] == "[40, 28]"
-    assert "Anima DiT with 40 blocks" in r.stdout
+    assert ("Anima DiT with 40 blocks" in r.stdout) or ("Anima DiT blocks: 40" in r.stderr)

@@ -94,6 +94,7 @@ class Models:
         self.frcnn = None
         self.maskrcnn = None
         self.qwen = None
+        self.alt_tagger = None       # (name, i2t.WD14Tagger) for Camie v2 / PixAI Tagger
         self.gpu_error = None
 
     def _torch(self):
@@ -120,6 +121,8 @@ class Models:
     def get_siglip(self):
         if self.siglip is None:
             torch = self._torch()
+            if self.device == "cuda":
+                self.release_qwen()
             from transformers import AutoModel, AutoProcessor
             self.loading("SigLIP2")
             name = "google/siglip2-so400m-patch16-384"
@@ -131,7 +134,7 @@ class Models:
     def embed_images(self, images):
         torch = self._torch()
         proc, model = self.get_siglip()
-        with torch.no_grad():
+        with torch.inference_mode():
             inp = proc(images=images, return_tensors="pt").to(self.device)
             inp["pixel_values"] = inp["pixel_values"].to(model.dtype)
             f = _features(model.get_image_features(**inp))
@@ -141,7 +144,7 @@ class Models:
     def embed_texts(self, texts):
         torch = self._torch()
         proc, model = self.get_siglip()
-        with torch.no_grad():
+        with torch.inference_mode():
             inp = proc(text=texts, padding="max_length", max_length=64, return_tensors="pt").to(self.device)
             f = _features(model.get_text_features(**inp))
             f = f / f.norm(dim=-1, keepdim=True)
@@ -151,6 +154,8 @@ class Models:
     def get_frcnn(self):
         if self.frcnn is None:
             self._torch()
+            if self.device == "cuda":
+                self.release_qwen()
             import torchvision
             self.loading("Faster R-CNN")
             w = torchvision.models.detection.FasterRCNN_ResNet50_FPN_V2_Weights.COCO_V1
@@ -169,7 +174,7 @@ class Models:
             small.thumbnail((1333, 1333))
         sx, sy = img.size[0] / small.size[0], img.size[1] / small.size[1]
         x = TF.to_tensor(small).to(self.device)
-        with torch.no_grad():
+        with torch.inference_mode():
             r = m([x])[0]
         out = []
         for box, label, score in zip(r["boxes"].cpu().numpy(), r["labels"].cpu().numpy(), r["scores"].cpu().numpy()):
@@ -182,6 +187,8 @@ class Models:
     def get_maskrcnn(self):
         if self.maskrcnn is None:
             self._torch()
+            if self.device == "cuda":
+                self.release_qwen()
             import torchvision
             self.loading("Mask R-CNN")
             w = torchvision.models.detection.MaskRCNN_ResNet50_FPN_V2_Weights.COCO_V1
@@ -195,7 +202,7 @@ class Models:
         import torchvision.transforms.functional as TF
         small = img.copy()
         small.thumbnail((1024, 1024))
-        with torch.no_grad():
+        with torch.inference_mode():
             r = self.get_maskrcnn()([TF.to_tensor(small).to(self.device)])[0]
         out = []
         for m, label in zip(r["masks"].cpu().numpy(), r["labels"].cpu().numpy()):
@@ -211,6 +218,10 @@ class Models:
             if self.gpu_error:   # a 4B VLM on the CPU takes minutes per image: say so instead of crawling
                 # (the app queues these captions again once this worker was restarted to try the GPU again)
                 raise GpuUnavailable("GPU が使えないため、説明文の生成を止めました。")
+            if self.device == "cuda":
+                # Free Stage-2 models (SigLIP2 / R-CNN / ONNX sessions) before loading the ~8.5GB 4B VLM
+                # so 12-16GB GPUs keep larger caption batches without spilling or OOMing.
+                self.release_stage2()
             from transformers import AutoModelForImageTextToText, AutoProcessor
             self.loading("Qwen3-VL-4B")
             name = "Qwen/Qwen3-VL-4B-Instruct"
@@ -238,7 +249,7 @@ class Models:
             proc.tokenizer.padding_side = "left"
             inputs = proc.apply_chat_template(convs, tokenize=True, add_generation_prompt=True, return_dict=True,
                                               padding=True, return_tensors="pt").to(model.device)
-            with torch.no_grad():
+            with torch.inference_mode():
                 out = model.generate(**inputs, max_new_tokens=160, do_sample=False)
         except Exception as e:
             if "out of memory" not in str(e).lower() or len(imgs) == 1:
@@ -250,11 +261,57 @@ class Models:
         texts = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
         return [t.strip() for t in texts]
 
-    def release(self):
+    def get_alt_tagger(self, name: str, i2t_dir: str | None, models_dir: str | None):
+        """Load Camie Tagger v2 or PixAI Tagger v0.9 via the bundled engines/i2t/i2t.py (shares models/i2t)."""
+        if self.alt_tagger is not None and self.alt_tagger[0] == name:
+            return self.alt_tagger[1]
+        self._torch()
+        if self.device == "cuda":
+            self.release_qwen()
+        self.alt_tagger = None
+        self.loading(name)
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        eng = Path(i2t_dir) if i2t_dir else (root / "engines" / "i2t")
+        if str(eng) not in sys.path:
+            sys.path.insert(0, str(eng))
+        import i2t as _i2t
+        if models_dir:
+            md = Path(models_dir)
+            _i2t.MODELS_DIR = md
+            _i2t.RATING_MODEL_PATH = md / "anime_rating" / "model.onnx"
+        tagger = _i2t.WD14Tagger(name, cpu_only=(self.device != "cuda"))
+        self.alt_tagger = (name, tagger)
+        return tagger
+
+    def tag_image(self, img, tagger_name: str | None = None, general_threshold: float = 0.2,
+                  character_threshold: float = 0.5, i2t_dir: str | None = None, models_dir: str | None = None):
+        if not tagger_name or tagger_name == "wd14_eva02":
+            from imgutils.tagging import get_wd14_tags
+            return get_wd14_tags(img, model_name="EVA02_Large",
+                                 general_threshold=general_threshold, character_threshold=character_threshold)
+        tagger = self.get_alt_tagger(tagger_name, i2t_dir, models_dir)
+        gth = 0.35 if tagger.camie and general_threshold <= 0.2 else general_threshold
+        tr = tagger.predict(img, general_th=gth, character_th=character_threshold)
+        general = {k: float(v) for k, v in tr.general}
+        chars = {k: float(v) for k, v in tr.characters}
+        rating = {tr.rating: float(tr.rating_score)} if tr.rating and tr.rating != "unknown" else {}
+        return rating, general, chars
+
+    def release_qwen(self):
+        if self.qwen is None:
+            return
+        self.qwen = None
+        gc.collect()
+        if self.torch is not None and self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
+
+    def release_stage2(self):
+        had = any(x is not None for x in (self.siglip, self.frcnn, self.maskrcnn, self.alt_tagger))
         self.siglip = None
         self.frcnn = None
         self.maskrcnn = None
-        self.qwen = None
+        self.alt_tagger = None
         try:
             from imgutils.utils import ts_lru_cache  # noqa: F401
             import imgutils.tagging.wd14 as wd
@@ -275,9 +332,14 @@ class Models:
                         f.cache_clear()
                     except Exception:
                         pass
-        gc.collect()
-        if self.torch is not None and self.torch.cuda.is_available():
-            self.torch.cuda.empty_cache()
+        if had or self.torch is not None:
+            gc.collect()
+            if self.torch is not None and self.torch.cuda.is_available():
+                self.torch.cuda.empty_cache()
+
+    def release(self):
+        self.qwen = None
+        self.release_stage2()
 
 
 M = Models()
@@ -287,14 +349,17 @@ def _norm_box(b, w, h):
     return [b[0] / w, b[1] / h, b[2] / w, b[3] / h]
 
 
-def analyze(path, crop):
+def analyze(path, crop, tagger=None, i2t_dir=None, models_dir=None):
     from imgutils.detect import detect_heads, detect_person
-    from imgutils.tagging import get_wd14_tags
     from imgutils.validate import anime_real_score
 
+    if M.device == "cuda":
+        M.release_qwen()
     img = load_image(path, crop)
     w, h = img.size
     res = {"version": ANALYZER_VERSION, "size": [w, h]}
+    if tagger and tagger != "wd14_eva02":
+        res["tagger"] = tagger
     t0 = time.time()
 
     real = anime_real_score(img)  # {'anime': p, 'real': p}
@@ -311,7 +376,8 @@ def analyze(path, crop):
     res["domain"] = {"label": label, "p_real": round(p_real, 3), "zs_photo": round(float(zs_photo), 4),
                      "zs_art": round(float(zs_art), 4), "confidence": conf}
 
-    rating, general, chars = get_wd14_tags(img, model_name="EVA02_Large", general_threshold=0.2, character_threshold=0.5)
+    rating, general, chars = M.tag_image(img, tagger_name=tagger, general_threshold=0.2, character_threshold=0.5,
+                                         i2t_dir=i2t_dir, models_dir=models_dir)
     res["tags"] = {"general": {k: round(float(v), 3) for k, v in general.items()},
                    "character": {k: round(float(v), 3) for k, v in chars.items()},
                    "rating": {k: round(float(v), 3) for k, v in rating.items()}}
@@ -381,6 +447,8 @@ def make_mask(path, mode, domain, out, crop=None):
     background).  background: everything but the people.  Edges are widened a little so hair and outlines are not
     cut off.  Returns facts for the UI (people and coverage inside the crop)."""
     import cv2
+    if M.device == "cuda":
+        M.release_qwen()
     img = load_image(path)
     w, h = img.size
     if crop and mode == "person":
@@ -427,7 +495,7 @@ def make_mask(path, mode, domain, out, crop=None):
     if mode == "background":
         m8 = 255 - m8
     tmp = out + ".part.png"
-    Image.fromarray(m8, "L").save(tmp)
+    Image.fromarray(m8).save(tmp)
     os.replace(tmp, out)
     return {"status": "done", "people": n, "method": method, "coverage": round(float(m8[cy0:cy1, cx0:cx1].mean()) / 255, 4),
             "size": [w, h]}
@@ -462,7 +530,8 @@ def main():
         op, rid = req.get("op"), req.get("rid")
         try:
             if op == "analyze":
-                emit({"rid": rid, "ok": True, "result": analyze(req["path"], req.get("crop"))})
+                emit({"rid": rid, "ok": True, "result": analyze(req["path"], req.get("crop"), req.get("tagger"),
+                                                                req.get("i2t_dir"), req.get("models_dir"))})
             elif op == "caption":
                 img = load_image(req["path"], req.get("crop"))
                 emit({"rid": rid, "ok": True, "text": M.caption(img, req["instruction"])})

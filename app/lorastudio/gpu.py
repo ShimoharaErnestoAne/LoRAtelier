@@ -151,11 +151,67 @@ def _memory_status():
         return None
 
 
+_pdh_lock = threading.Lock()
+_pdh_state: dict = {"ready": False, "failed": False, "pdh": None, "query": None, "counter": None}
+
+
+def _shared_gpu_memory_pdh() -> float | None:
+    """Read '\\GPU Process Memory(*)\\Shared Usage' via Windows PDH API directly (milliseconds, no PowerShell spawn)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+        _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+    class _PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+        _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", _PDH_FMT_COUNTERVALUE)]
+
+    PDH_FMT_DOUBLE = 0x00000200
+    PDH_MORE_DATA = 0x800007D2
+
+    with _pdh_lock:
+        if _pdh_state["failed"]:
+            return None
+        try:
+            if not _pdh_state["ready"]:
+                pdh = ctypes.windll.pdh
+                query = wintypes.HANDLE()
+                if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                    _pdh_state["failed"] = True
+                    return None
+                counter = wintypes.HANDLE()
+                if pdh.PdhAddEnglishCounterW(query, r"\GPU Process Memory(*)\Shared Usage", 0, ctypes.byref(counter)) != 0:
+                    pdh.PdhCloseQuery(query)
+                    _pdh_state["failed"] = True
+                    return None
+                _pdh_state.update(ready=True, pdh=pdh, query=query, counter=counter)
+            pdh, query, counter = _pdh_state["pdh"], _pdh_state["query"], _pdh_state["counter"]
+            if pdh.PdhCollectQueryData(query) != 0:
+                return None
+            buf_sz, item_cnt = wintypes.DWORD(0), wintypes.DWORD(0)
+            rc = pdh.PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ctypes.byref(buf_sz), ctypes.byref(item_cnt), None) & 0xFFFFFFFF
+            if rc != PDH_MORE_DATA or buf_sz.value == 0:
+                return 0.0 if rc == 0 else None
+            buf = (ctypes.c_byte * buf_sz.value)()
+            rc = pdh.PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, ctypes.byref(buf_sz), ctypes.byref(item_cnt), buf) & 0xFFFFFFFF
+            if rc != 0:
+                return None
+            items = ctypes.cast(buf, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
+            total = sum(items[i].FmtValue.doubleValue for i in range(item_cnt.value) if items[i].FmtValue.CStatus == 0)
+            return round(total / 2**30, 2)
+        except (AttributeError, OSError):
+            _pdh_state["failed"] = True
+            return None
+
+
 def shared_gpu_memory_gb() -> float | None:
     """Total 'shared GPU memory' in use (system RAM the Windows driver lends to the GPU).
     On Windows, running out of VRAM usually does NOT raise an out-of-memory error: the driver spills
     into system RAM and training becomes many times slower.  Measured: SDXL at 2048px/batch 16 on a
     16GB card -> 8.1GB shared, 16 s/step, no error."""
+    v = _shared_gpu_memory_pdh()
+    if v is not None:
+        return v
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command",
                               r"((Get-Counter '\GPU Process Memory(*)\Shared Usage').CounterSamples | Measure-Object CookedValue -Sum).Sum"],

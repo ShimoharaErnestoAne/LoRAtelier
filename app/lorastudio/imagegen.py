@@ -20,8 +20,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import comfyflow, config, loraconf
-from .evaluate import ATTENTION_FLAGS, ATTENTION_PACKAGES, attention_installed
+from . import comfyflow, config, loraconf, snapref
+from .evaluate import ATTENTION_FLAGS, ATTENTION_PACKAGES, EASYCACHE_MODES, apply_perf_sampling, attention_installed
 from .evaluate import (COUPLE_FAMILIES, EDIT_H3, KEEP_COMFY_OWNERS, NATIVE_SIZE, SAMPLING, comfy, comfy_user, take_output,
                        wants_negpip)
 from .events import bus
@@ -41,10 +41,12 @@ PRESETS = DIR / "presets.json"
 PRESET_THUMBS = DIR / "preset_thumbs"
 PRESET_THUMB_PX = 512
 INIT_DIR = DIR / "init"   # source images of image-to-image (one file per content, shared by the requests using it)
+REF_DIR = DIR / "refs"    # reference pictures (参照画像, SnapRef), kept the same way
 DENOISE_DEFAULT = 0.6
 PRESET_KEYS = ("model_id", "loras", "positive", "negative")
 KEEP_ALIVE_S = 300
-SAMPLING_KEYS = ("steps", "cfg", "sampler", "scheduler", "clip_skip", "fast", "rescale")   # not fast_choices (computed)
+BATCH_SIZES = (1, 2, 4)
+SAMPLING_KEYS = ("steps", "cfg", "sampler", "scheduler", "clip_skip", "fast", "rescale", "easycache", "compile")   # not fast_choices (computed)
 
 _lock = threading.RLock()
 _cancel: set[str] = set()
@@ -396,6 +398,32 @@ def _denoise(v) -> float:
     return clamp_denoise(v, DENOISE_DEFAULT)
 
 
+def save_ref(data: bytes) -> dict:
+    return snapref.save_image(data, REF_DIR)
+
+
+def ref_file(name) -> Path | None:
+    return snapref.image_file(REF_DIR, name)
+
+
+def ref_view(form: dict, model: dict | None) -> dict:
+    """What the page shows under 参照画像 for the chosen model: whether the model can take reference pictures, how
+    many, the adapters there are (with the modes each knows) and the one a request would use now."""
+    fam = (model or {}).get("family")
+    if fam not in snapref.FAMILIES:
+        return {"family": fam, "usable": False, "max": 0, "adapters": [], "chosen": None, "modes": []}
+    found = snapref.adapters(fam)
+    ref = snapref.clean(form.get("ref")) or {"mode": "cs", "adapter": ""}
+    a = snapref.pick(fam, ref["mode"], ref["adapter"], found)
+    return {"family": fam, "usable": True, "max": snapref.MAX_IMAGES[fam],
+            "adapters": [{"path": x["path"], "name": x["name"], "modes": x["modes"]} for x in found],
+            "chosen": a["path"] if a else None,
+            # the modes any adapter there knows (SnapRef Moss: one); none there: all, so the choice is not lost
+            "modes": (sorted({m for x in found for m in x["modes"]}, key=snapref.REF_MODES.index) if found else list(snapref.REF_MODES))
+            if fam == "anima" else ["cs"],
+            "catalog": snapref.CATALOG_NAME[fam]}
+
+
 # MOSS-Image editing (an edit LoRA and a source image): ComfyUI-Moss-Image-Edit-Native's recommended settings, 30 steps
 # euler / simple, cfg 5 for chinoll's LoRA and 3 for MOSS-Image-Edit-HQ; what the user set in 詳細 is kept
 EDIT_SAMPLING = {"steps": 30, "sampler": "euler", "scheduler": "simple"}
@@ -422,12 +450,16 @@ def request_sampling(model: dict | None, form: dict) -> tuple[dict, str | None]:
     """The default sampling of a request and its edit layout (None: not editing)."""
     edit = edit_format(model, form)
     fast = (form.get("sampling") or {}).get("fast") or None
-    # editing: the 8-step LoRA (made for text-to-image) only when switched on in 詳細
-    ds = default_sampling(model, fast or ("off" if edit else None))
+    # reference pictures on MOSS-Image (SnapRef Moss): its own sampling, as for editing below
+    ref = not edit and bool(model) and model["family"] == "moss_image" and bool(snapref.settings(snapref.clean(form.get("ref")), model))
+    # editing / reference pictures: the 8-step LoRA (made for text-to-image) only when switched on in 詳細
+    ds = default_sampling(model, fast or ("off" if edit or ref else None))
     if edit == EDIT_H3:   # the model's own 6 steps, as for text-to-image
         return ds, edit
     if edit and ds.get("fast") in (None, "off"):
         ds.update(EDIT_SAMPLING, cfg=5.0 if edit == EDIT_CHINOLL else 3.0)
+    if ref and ds.get("fast") in (None, "off"):
+        ds.update(snapref.MOSS_SAMPLING)
     return ds, edit
 
 
@@ -477,7 +509,11 @@ def check(form: dict) -> dict:
     notes = [experimental_note(model.get("variant"))] if model and experimental_note(model.get("variant")) else []
     if tuned_note(model):
         notes.append(tuned_note(model))
-    return {"errors": errors, "notes": notes, "model": model}
+    reg = form.get("regions") if isinstance(form.get("regions"), dict) else {}
+    ref_errors, ref_notes = snapref.check(snapref.clean(form.get("ref")), model, REF_DIR,
+                                          edit=bool(edit_format(model, form)) and (model or {}).get("family") == "moss_image",
+                                          regions=any(str(reg.get(k) or "").strip() for k in ("left", "right")))
+    return {"errors": errors + ref_errors, "notes": notes + ref_notes, "model": model}
 
 
 def submit(form: dict, runner) -> dict:
@@ -496,6 +532,12 @@ def submit(form: dict, runner) -> dict:
         count = max(1, min(MAX_COUNT, int(form.get("count") or 1)))
     except (TypeError, ValueError):
         raise ValueError("枚数は整数で入れてください") from None
+    try:
+        batch_size = int(form.get("batch_size") or 1)
+    except (TypeError, ValueError):
+        batch_size = 1
+    if batch_size not in BATCH_SIZES:
+        batch_size = 1
     loras = [{"path": lo["path"], "strength": float(lo.get("strength", 1.0)),
               **({"trigger": bool(lo["trigger"])} if lo.get("trigger") is not None else {}),
               **({"words": loraconf.clean_words(lo["words"])} if isinstance(lo.get("words"), list) else {})}
@@ -504,6 +546,9 @@ def submit(form: dict, runner) -> dict:
     reg = form.get("regions") or {}
     regions = [str(reg.get("left") or "").strip(), str(reg.get("right") or "").strip()]         if model["family"] in COUPLE_FAMILIES and isinstance(reg, dict) else []
     regions = regions if any(regions) else []
+    ref = snapref.settings(snapref.clean(form.get("ref")), model)   # 参照画像 (SnapRef): the pictures and the adapter file
+    if ref and model["family"] == "anima":
+        regions = []   # not together with the reference node (said on the page: snapref.check)
     # the typed prompt is kept as typed (restored by "この設定に戻す"); trigger words are added when sent
     sent, added = loraconf.apply(form["positive"].strip(), loras)
     asked = (_size(form.get("width"), n, model), _size(form.get("height"), n, model))
@@ -517,11 +562,13 @@ def submit(form: dict, runner) -> dict:
         **({"size_asked": list(asked)} if (width, height) != asked else {}),   # made smaller (fit_area): said on the result
         "seed": check_seed(seed, count) if seed not in (None, "") else random.randint(1, 2**31 - 1000),
         "count": count,
+        **({"batch_size": batch_size} if batch_size > 1 else {}),
         "sampling": {**ds, **over}, "sampling_overrides": over,
         **({"init_image": Path(form["init_image"]).name, "denoise": _denoise(form.get("denoise"))} if form.get("init_image") else {}),
         **({"edit": edit} if edit else {}),
         **({"thumb_for": form["thumb_for"], "thumb_name": form.get("thumb_name") or ""} if form.get("thumb_for") else {}),
         **({"regions": regions} if regions else {}),
+        **({"ref": ref} if ref else {}),
         **companions(form, model),
         **({"attention": form["attention"]} if form.get("attention") in ATTENTION_FLAGS else {}),
     }
@@ -613,7 +660,44 @@ def delete(eid: str) -> bool:
             from .evaluate import COMFY_INPUT
             for f in (INIT_DIR / init, COMFY_INPUT / init):   # no other request or the form uses it
                 f.unlink(missing_ok=True)
+        _drop_refs(_ref_names(e["settings"]), rest)
     return True
+
+
+def _ref_names(holder: dict) -> set[str]:
+    """The reference pictures a form or a request's settings name."""
+    ref = (holder or {}).get("ref")
+    return {str(im.get("name")) for im in (ref.get("images") or []) if isinstance(im, dict) and im.get("name")} if isinstance(ref, dict) else set()
+
+
+def _drop_refs(names: set[str], rest: list[dict]):
+    """Remove the reference pictures no other request and not the form uses any more (also their copies in ComfyUI's
+    input folder)."""
+    if not names:
+        return
+    from .evaluate import COMFY_INPUT
+    used = _ref_names(get_form()).union(*(_ref_names(x["settings"]) for x in rest))
+    for name in names - used:
+        f = ref_file(name)
+        if f:
+            f.unlink(missing_ok=True)
+            for n in snapref.staged_names(name):
+                (COMFY_INPUT / n).unlink(missing_ok=True)
+
+
+def prune_refs(min_age_s: float = 600):
+    """Remove the stored reference pictures neither the form nor any request names (put in and taken out again
+    without generating).  Only this page's own copies (REF_DIR); a picture just sent is not in the saved form yet,
+    so the newest ones are left."""
+    if not REF_DIR.is_dir():
+        return
+    used = _ref_names(get_form()).union(*(_ref_names(x["settings"]) for x in history()))
+    for f in REF_DIR.glob(snapref.PREFIX + "*.png"):
+        try:
+            if f.name not in used and time.time() - f.stat().st_mtime > min_age_s:
+                f.unlink()
+        except OSError:
+            pass
 
 
 def run(eid: str):
@@ -644,6 +728,7 @@ def run(eid: str):
         fast_gone = sampling.get("fast") in FAST_SLOTS and FAST_SLOTS[sampling["fast"]] not in staged
         if fast_gone:   # the fast LoRA was removed after this request was made: its few steps / CFG 1 need it
             sampling = {**sampling, **SAMPLING.get(model["family"], {}), "fast": "off"}
+        sampling = apply_perf_sampling(sampling, for_job="imagegen")
         loras = [(_stage("loras", lo["path"]), lo["strength"]) for lo in s["loras"]]
         if s.get("vae"):   # the VAE / CLIP chosen in 詳細 instead of the model's own
             staged["vae_override" if model["family"] == "sdxl" else "vae"] = _stage("vae", s["vae"])
@@ -655,7 +740,21 @@ def run(eid: str):
             if not src:
                 raise RuntimeError("元画像が見つかりません（消された可能性があります）")
             init = {"image": stage_comfy_input(src), "denoise": s["denoise"]}
-        comfy.ensure_started(s.get("attention") or "")   # restarts only for unknown folders / custom nodes, or another attention
+        ref = None
+        if s.get("ref"):   # 参照画像: the adapter file and the pictures, as ComfyUI finds them
+            r, fam = s["ref"], model["family"]
+            if not Path(r["adapter"]).is_file():
+                raise RuntimeError(f"参照アダプターが見つかりません（消された可能性があります）: {Path(r['adapter']).name}")
+            images = []
+            for im in r["images"]:
+                src = ref_file(im["name"])
+                if not src:
+                    raise RuntimeError("参照画像が見つかりません（消された可能性があります）")
+                images.append({"image": snapref.stage_image(src, fam), "weight": im["weight"]})
+            ref = {"adapter": _stage("snapref_moss" if fam == "moss_image" else "loras", r["adapter"]), "images": images,
+                   "mode": r["mode"], "strength": r["strength"], "fidelity": r["fidelity"]}
+        comfy._next_job = "imagegen"
+        comfy.ensure_started(s.get("attention") or "")   # restarts only for unknown folders / custom nodes, or another attention / --fast
         _kept = True
         log0 = comfy.log_size()
         h3 = model["family"] == "h3_image"   # edits a source image itself (ComfyUI's own node): no edit pack needed
@@ -667,6 +766,13 @@ def run(eid: str):
             ["追加の部品（ComfyUI-ppm）を読み込めなかったため、左右の描き分け・白飛びの抑制・マイナスの強さの指定なしで生成しました。"]
         if fast_gone:
             no_ppm.append("高速化の LoRA が見つからなかったため、通常の手数で生成しました。")
+        if ref and not (comfy.ref_moss if model["family"] == "moss_image" else comfy.ref_anima):
+            # the node pack was not put in place or did not load (ComfyUI's log says why): generated without it, and said
+            no_ppm.append("参照画像を読む部品（" + ("SnapRef Moss" if model["family"] == "moss_image" else "ComfyUI-ppm") +
+                          "）を読み込めなかったため、参照画像を使わずに生成しました。")
+            ref = None
+        if ref and init and s.get("edit") and not h3:   # (refused when the request is made; an older request)
+            ref = None
         if init and s.get("edit") and not h3 and not comfy.moss_edit:
             no_ppm.append("編集用の部品（ComfyUI-Moss-Image-Edit-Native）を読み込めなかったため、指示での編集ではなく、"
                           "元画像を下地にする方法で生成しました。")
@@ -680,41 +786,71 @@ def run(eid: str):
                           f"縦横比を保って {s['width']} × {s['height']} に縮めて生成しました。")
         if no_ppm:
             _update(eid, warnings=no_ppm)
-        for i in range(s["count"]):
-            if eid in _cancel:
-                break
-            if i == 0:   # the count of images done is in the progress (memory only): the history file is written once per image
-                _update(eid, message="生成中")
-            t_img = time.time()
-            first: list = []   # (time, step) of the first step report of this image
-            _set_progress(eid, phase="loading" if i == 0 else "sampling", image=i + 1, step=0, steps=0,
-                          eta_s=_eta(durations, s["count"] - i - 1, None))
-
-            def on_progress(step, steps, i=i, t_img=t_img, first=first):
-                now = time.time()
-                if not first:
-                    first.append((now, step))
-                t0, s0 = first[0]
-                rate = (now - t0) / (step - s0) if step > s0 else None   # measured seconds per step
-                this = (steps - step) * rate if rate else None
-                _set_progress(eid, phase="sampling", image=i + 1, step=step, steps=steps,
-                              eta_s=_eta(durations, s["count"] - i - 1, this, steps * rate if rate else None))
-            seed = s["seed"] + i
-            g = build_graph(model, staged, loras, s.get("prompt_sent") or s["positive"], s["negative"], seed, s["width"], s["height"],
-                            sampling, f"lsimg_{eid}", init=init, regions=s.get("regions"))
-            try:
-                out = comfy.run_prompt(g, on_progress=on_progress)
-            except RuntimeError:
+        req_batch = max(1, min(4, int(s.get("batch_size") or 1)))
+        eff_batch = req_batch if (req_batch > 1 and not init and not h3 and not ref and not s.get("regions")) else 1
+        prompt_text = s.get("prompt_sent") or s["positive"]
+        pipeline = comfy.running() and "run_prompt" not in comfy.__dict__
+        queued_pid: str | None = None
+        i = 0
+        try:
+            while i < s["count"]:
                 if eid in _cancel:
                     break
-                raise
-            name = f"{eid}_{i}_s{seed}.png"
-            take_output(out[0], img_dir / name)
-            images.append({"file": name, "seed": seed})
-            durations.append(time.time() - t_img)
-            if i == 0 and loras:
-                warnings = comfy.lora_warnings(log0)
-            _update(eid, images=images, warnings=no_ppm + ([f"LoRA の一部を読み込めませんでした（{len(warnings)} 件）。この生成モデルに合わない LoRA の可能性があります。"] if warnings else []))
+                chunk = min(eff_batch, s["count"] - i)
+                if i == 0:   # the count of images done is in the progress (memory only): the history file is written once per batch
+                    _update(eid, message="生成中")
+                t_img = time.time()
+                first: list = []   # (time, step) of the first step report of this batch
+                _set_progress(eid, phase="loading" if i == 0 else "sampling", image=i + 1, step=0, steps=0,
+                              eta_s=_eta(durations, s["count"] - i - chunk, None))
+
+                def on_progress(step, steps, i=i, chunk=chunk, t_img=t_img, first=first):
+                    now = time.time()
+                    if not first:
+                        first.append((now, step))
+                    t0, s0 = first[0]
+                    rate = (now - t0) / (step - s0) if step > s0 else None   # measured seconds per step
+                    this = (steps - step) * rate if rate else None
+                    per = (steps * rate / chunk) if rate else None
+                    _set_progress(eid, phase="sampling", image=i + 1, step=step, steps=steps,
+                                  eta_s=_eta(durations, s["count"] - i - chunk, this, per))
+                seed = s["seed"] + i
+                g = build_graph(model, staged, loras, prompt_text, s["negative"], seed, s["width"], s["height"],
+                                sampling, f"lsimg_{eid}", init=init, regions=s.get("regions"), ref=ref, batch_size=chunk)
+                try:
+                    if queued_pid is not None:
+                        pid, queued_pid = queued_pid, None
+                        out = comfy.wait_prompt(pid, on_progress=on_progress)
+                    else:
+                        out = comfy.run_prompt(g, on_progress=on_progress)
+                except RuntimeError:
+                    if eid in _cancel:
+                        break
+                    raise
+                next_i = i + chunk
+                # Overlap the next batch's GPU sampling with saving the finished images and updating history.json
+                if pipeline and next_i < s["count"] and eid not in _cancel:
+                    next_chunk = min(eff_batch, s["count"] - next_i)
+                    g_next = build_graph(model, staged, loras, prompt_text, s["negative"], s["seed"] + next_i,
+                                         s["width"], s["height"], sampling, f"lsimg_{eid}",
+                                         init=init, regions=s.get("regions"), ref=ref, batch_size=next_chunk)
+                    try:
+                        queued_pid = comfy.queue_prompt(g_next)
+                    except Exception:
+                        queued_pid = None
+                for k, o in enumerate(out[:chunk]):
+                    name = f"{eid}_{i + k}_s{seed}.png"
+                    take_output(o, img_dir / name)
+                    images.append({"file": name, "seed": seed, **({"batch_index": k} if chunk > 1 else {})})
+                elapsed = time.time() - t_img
+                n_got = max(1, min(len(out), chunk))
+                durations.extend([elapsed / n_got] * n_got)
+                if i == 0 and loras:
+                    warnings = comfy.lora_warnings(log0)
+                _update(eid, images=images, warnings=no_ppm + ([f"LoRA の一部を読み込めませんでした（{len(warnings)} 件）。この生成モデルに合わない LoRA の可能性があります。"] if warnings else []))
+                i = next_i
+        finally:
+            comfy.discard_prompt(queued_pid)
     except Exception as ex:
         _progress.pop(eid, None)
         _update(eid, status="failed", message=f"生成に失敗しました: {ex}", images=images)
@@ -752,6 +888,7 @@ def _run_workflow(eid: str, s: dict):
             raise RuntimeError("読み込んだ workflow が見つかりません")
         graph = comfyflow.apply_prompts(graph, s["positive"], s["negative"])
         graph, notes, wf_model = comfyflow.resolve_files(graph, comfyflow.local_files(), comfy.stage_model, registry.list())
+        comfy._next_job = "imagegen"
         comfy.ensure_started(s.get("attention") or "")
         _kept = True
         info = comfy._get("/object_info", timeout=60)   # which nodes make the empty image (substitute)
@@ -763,38 +900,52 @@ def _run_workflow(eid: str, s: dict):
         if errors:
             raise RuntimeError(" ".join(errors))
         _update(eid, message="生成中")
-        for i in range(s["count"]):
-            if eid in _cancel:
-                break
-            t_img = time.time()
-            first: list = []
-            _set_progress(eid, phase="loading" if i == 0 else "sampling", image=i + 1, step=0, steps=0,
-                          eta_s=_eta(durations, s["count"] - i - 1, None))
-
-            def on_progress(step, steps, i=i, first=first):
-                now = time.time()
-                if not first or step < first[-1][1]:   # a workflow may sample more than once (hires): measured per pass
-                    first.append((now, step))
-                t0, s0 = first[-1]
-                rate = (now - t0) / (step - s0) if step > s0 else None
-                _set_progress(eid, phase="sampling", image=i + 1, step=step, steps=steps,
-                              eta_s=_eta(durations, s["count"] - i - 1, (steps - step) * rate if rate else None))
-            seed = s["seed"] + i
-            try:
-                out = comfy.run_prompt(comfyflow.for_run(graph, seed, f"lsimg_{eid}"), on_progress=on_progress)
-            except RuntimeError:
+        pipeline = comfy.running() and "run_prompt" not in comfy.__dict__
+        queued_pid: str | None = None
+        try:
+            for i in range(s["count"]):
                 if eid in _cancel:
                     break
-                raise
-            outs = [o for o in out if o.get("type", "output") == "output"]
-            if not outs:
-                raise RuntimeError("workflow が画像を保存しませんでした")
-            for k, o in enumerate(outs):
-                name = f"{eid}_{i}{f'_{k}' if k else ''}_s{seed}.png"
-                take_output(o, img_dir / name)
-                images.append({"file": name, "seed": seed})
-            durations.append(time.time() - t_img)
-            _update(eid, images=images)
+                t_img = time.time()
+                first: list = []
+                _set_progress(eid, phase="loading" if i == 0 else "sampling", image=i + 1, step=0, steps=0,
+                              eta_s=_eta(durations, s["count"] - i - 1, None))
+
+                def on_progress(step, steps, i=i, first=first):
+                    now = time.time()
+                    if not first or step < first[-1][1]:   # a workflow may sample more than once (hires): measured per pass
+                        first.append((now, step))
+                    t0, s0 = first[-1]
+                    rate = (now - t0) / (step - s0) if step > s0 else None
+                    _set_progress(eid, phase="sampling", image=i + 1, step=step, steps=steps,
+                                  eta_s=_eta(durations, s["count"] - i - 1, (steps - step) * rate if rate else None))
+                seed = s["seed"] + i
+                try:
+                    if queued_pid is not None:
+                        pid, queued_pid = queued_pid, None
+                        out = comfy.wait_prompt(pid, on_progress=on_progress)
+                    else:
+                        out = comfy.run_prompt(comfyflow.for_run(graph, seed, f"lsimg_{eid}"), on_progress=on_progress)
+                except RuntimeError:
+                    if eid in _cancel:
+                        break
+                    raise
+                if pipeline and i + 1 < s["count"] and eid not in _cancel:
+                    try:
+                        queued_pid = comfy.queue_prompt(comfyflow.for_run(graph, s["seed"] + i + 1, f"lsimg_{eid}"))
+                    except Exception:
+                        queued_pid = None
+                outs = [o for o in out if o.get("type", "output") == "output"]
+                if not outs:
+                    raise RuntimeError("workflow が画像を保存しませんでした")
+                for k, o in enumerate(outs):
+                    name = f"{eid}_{i}{f'_{k}' if k else ''}_s{seed}.png"
+                    take_output(o, img_dir / name)
+                    images.append({"file": name, "seed": seed})
+                durations.append(time.time() - t_img)
+                _update(eid, images=images)
+        finally:
+            comfy.discard_prompt(queued_pid)
     except Exception as ex:
         _progress.pop(eid, None)
         _update(eid, status="failed", message=f"生成に失敗しました: {ex}", images=images)
@@ -887,6 +1038,7 @@ def recover():
         if e["status"] == "cancelled" and e["settings"].get("thumb_for"):
             _preset_thumb_done(e["settings"]["thumb_for"], e["id"], None, "アプリの終了で止まりました")
     prune_preset_thumbs()
+    prune_refs()
 
 
 def to_recipe(settings: dict) -> dict:
@@ -920,6 +1072,9 @@ def copy_to_project(projects, eid: str, project_id: str | None, name: str | None
     old = p.meta("gen_recipe") or {}
     recipe = {**old, **to_recipe(e["settings"])}
     p.set_meta(gen_recipe=recipe)
+    # 参照画像 (SnapRef) is of the image page only: said, so the material is not expected to follow the pictures
+    ref_note = ["参照画像はコピーしていません（素材の生成では参照画像を使いません）。キャラクターの見た目は、プロンプトに書いてください。"] \
+        if e["settings"].get("ref") else []
     cur = p.meta("model_id")
     changed = bool(registry.get(recipe["gen_model_id"]) and (not cur or cur == old.get("gen_model_id")) and cur != recipe["gen_model_id"])
     if changed:
@@ -927,4 +1082,4 @@ def copy_to_project(projects, eid: str, project_id: str | None, name: str | None
     chk = check_recipe(recipe)
     # model_changed: the model the LoRA is trained on followed the generation model (the caller resets what belongs
     # to the previous model); previous_model_id: what it was before
-    return {"project_id": p.id, "notes": chk["notes"], "check": chk["errors"], "model_changed": changed, "previous_model_id": cur}
+    return {"project_id": p.id, "notes": ref_note + chk["notes"], "check": chk["errors"], "model_changed": changed, "previous_model_id": cur}

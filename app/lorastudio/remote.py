@@ -29,7 +29,8 @@ from pathlib import Path
 
 from . import config
 from .events import bus
-from .models import (FAMILY_LABEL, detect_gguf, detect_header, detect_lora_header, is_lora_keys, library, registry)
+from .models import (FAMILY_LABEL, detect_gguf, detect_header, detect_lora_header, is_lora_keys, library, ref_adapter,
+                     registry)
 
 UA = {"User-Agent": "LoRAtelier/1.0"}
 SAFE_EXT = (".safetensors", ".gguf")
@@ -42,7 +43,7 @@ CIVITAI_BASE = {"pony": "pony", "illustrious": "illustrious", "noobai": "noobai_
                 "qwen": "qwen_image", "zimageturbo": "zimage_turbo", "zimagebase": "zimage_base"}
 
 DEST_LABEL = {"checkpoints": "checkpoint", "diffusion_models": "モデル本体", "loras": "LoRA",
-              "text_encoders": "テキストエンコーダー", "vae": "VAE"}
+              "text_encoders": "テキストエンコーダー", "vae": "VAE", "snapref_moss": "参照アダプター"}
 
 _state: dict[str, dict] = {}
 _lock = threading.Lock()
@@ -114,6 +115,11 @@ def _range(url: str, start: int, end: int, headers: dict | None = None) -> bytes
 def classify_header(hdr: dict, name: str) -> dict:
     """What a safetensors file is and where it goes under models/."""
     keys = [k for k in hdr if k != "__metadata__"]
+    ref = ref_adapter(hdr.get("__metadata__") or {})
+    if ref:   # a reference adapter (SnapRef): to where its node looks for it; used under 参照画像 of the image page
+        fam = ref["family"]
+        return {"kind": "ref", "dest": "snapref_moss" if fam == "moss_image" else "loras", "family": fam, "ok": True,
+                "evidence": f"{FAMILY_LABEL.get(fam, fam)} 用の参照アダプター（{ref['label']}）。画像生成の「参照画像」で使います"}
     if is_lora_keys(keys):
         d = detect_lora_header(hdr, name)
         bad = d["family"] in ("sd15", "flux")
@@ -728,7 +734,7 @@ def _place(st: dict, tmp: Path, name: str, hint: str | None):
                 if not (hint == "noobai_eps" and m.get("variant") == "noobai_vpred") and                         not (hint == "anima" and m.get("variant") == "anima29"):   # 2.9B is told by its block count
                     registry.update(m["id"], variant=hint, variant_confirmed=True)
     st.update(state="done", message="完了", path=str(final), kind=cls["kind"], dest=cls["dest"],
-              dest_label=DEST_LABEL.get(cls["dest"], ""))
+              dest_label="参照アダプター" if cls["kind"] == "ref" else DEST_LABEL.get(cls["dest"], ""))
 
 
 def classify_local(path: Path, name: str) -> dict:

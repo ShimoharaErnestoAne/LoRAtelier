@@ -110,6 +110,8 @@ AI で生成した画像からキャラ LoRA を作るときは、生成に使�
 
 画面右上の「画像生成」では、モデルと LoRA、プロンプト、画像の大きさを決めるだけで画像を生成できます。気に入った結果が出たら、その設定を、AI 生成画像からキャラ LoRA を作るプロジェクトの生成設定に写せます（画像の大きさと seed は写しません）。
 
+「画像生成」の「参照画像」にキャラクターの画像を入れると、LoRA を学習しなくても、その画像のキャラクターを描きます（SnapRef。Anima と MOSS-Image で使えます。試験導入で、実際のモデルでの出来上がりはまだ確かめていません）。「設定」の「おすすめのモデル」から、参照アダプター（「SnapRef v2s PRE1」か「SnapRef Moss PRE1」）を追加して使います。Anima 用のアダプターは、Anima と同じ非商用のライセンスです。
+
 使っているプログラムやモデルの出典とライセンスは、`LICENSES.md` にまとめています。
 
 <a id="english"></a>
@@ -207,6 +209,8 @@ The feature that makes a character LoRA from AI-generated images lets you choose
 "画像からプロンプト" (Image to prompt) at the top right gives you every feature of i2t (a tool that makes prompts for Stable Diffusion and others from images).
 
 "画像生成" (Image generation) at the top right generates images from just a model, LoRAs, a prompt and an image size. If you like the result, you can copy those settings into the generation settings of a project that makes a character LoRA from AI-generated images (the image size and seed are not copied).
+
+Put pictures of a character into "参照画像" (Reference pictures) on the "画像生成" page and the character is drawn without training a LoRA (SnapRef; for Anima and MOSS-Image; experimental, the results with the real models have not been checked yet). Add a reference adapter ("SnapRef v2s PRE1" or "SnapRef Moss PRE1") from "おすすめのモデル" (Recommended models) in the settings to use it. The adapter for Anima is under the same non-commercial license as Anima.
 
 Sources and licenses: `LICENSES.md`
 

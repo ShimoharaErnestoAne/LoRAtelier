@@ -73,10 +73,13 @@ def _rmtree(d: Path) -> None:
     shutil.rmtree(d, onerror=writable)
 
 
-def _unpack(z: Path, work: Path) -> list[str]:
+def _unpack(z: Path, work: Path, subdir: str = "") -> list[str]:
     """The zip's files into work, without the one top folder GitHub wraps them in (<repo>-<commit>/: left out so the
-    paths stay as short as in the final place).  Returns the files' paths, relative to work, with "/"."""
+    paths stay as short as in the final place).  subdir: only the files of that folder of the repository, without
+    it in their paths (a custom node that is one folder of a larger repository).  Returns the files' paths,
+    relative to work, with "/"."""
     files = []
+    pre = subdir.strip("/") + "/" if subdir.strip("/") else ""
     with zipfile.ZipFile(z) as f:
         tops = {i.filename.split("/", 1)[0] for i in f.infolist()}
         if len(tops) != 1:
@@ -86,6 +89,10 @@ def _unpack(z: Path, work: Path) -> list[str]:
             rel = i.filename.split("/", 1)[1] if "/" in i.filename else ""
             if not rel or i.is_dir():
                 continue
+            if pre:
+                if not rel.startswith(pre):
+                    continue
+                rel = rel[len(pre):]
             out = (work / rel).resolve()
             if root not in out.parents:   # a name that points outside the folder
                 raise zipfile.BadZipFile(f"unexpected name {i.filename!r}")
@@ -98,8 +105,9 @@ def _unpack(z: Path, work: Path) -> list[str]:
     return sorted(files)
 
 
-def fetch_archive(url: str, commit: str, dest: Path, log=None) -> None:
-    """Put the repository's files at `commit` in dest, from GitHub's zip (no git needed).
+def fetch_archive(url: str, commit: str, dest: Path, log=None, subdir: str = "") -> None:
+    """Put the repository's files at `commit` in dest, from GitHub's zip (no git needed).  subdir: only that folder
+    of the repository (its files go directly into dest).
 
     dest is new: it appears only when everything is unpacked.  dest is there (an older version, from a zip or from
     git): the new files are written over it, the files only the older zip had are removed, and everything else in
@@ -120,7 +128,7 @@ def fetch_archive(url: str, commit: str, dest: Path, log=None) -> None:
             raise RuntimeError(f"{dest.name} を GitHub から取得できませんでした（{e}）。インターネットに接続できるか確認してください。") from None
         work.mkdir()
         try:
-            files = _unpack(z, work)
+            files = _unpack(z, work, subdir)
         except (zipfile.BadZipFile, OSError) as e:
             raise RuntimeError(f"取得した {dest.name} の zip を展開できませんでした（{e}）。通信の途中で壊れた可能性があります。"
                                "もう一度実行してください。") from None

@@ -98,7 +98,8 @@ def _fetch_engine(e: dict, d: Path) -> None:
     git made earlier is updated with git, when git runs (it also removes the files the new version dropped); when
     that does not work, the zip is written over the folder."""
     _use_local_git()
-    if (d / ".git").is_dir() and shutil.which("git"):
+    sub = e.get("subdir") or ""   # the engine is one folder of its repository (SnapRef Moss): never a git checkout
+    if not sub and (d / ".git").is_dir() and shutil.which("git"):
         # safe.directory: git refuses folders it thinks belong to another user (exFAT drives, copied folders)
         git = ["git", "-c", f"safe.directory={d.as_posix()}", "-C", str(d)]
         try:
@@ -114,7 +115,7 @@ def _fetch_engine(e: dict, d: Path) -> None:
                 return
         except (RuntimeError, OSError) as ex:   # git is there but does not work (blocked, a broken checkout)
             print(f"LoRAtelier: {d.name} を git で更新できなかったため、zip で取得します（{ex}）", flush=True)
-    fetch_archive(e["url"], e["commit"], d)
+    fetch_archive(e["url"], e["commit"], d, subdir=sub)
 
 
 def install_engine(name: str, st: dict | None = None) -> None:
@@ -124,7 +125,7 @@ def install_engine(name: str, st: dict | None = None) -> None:
     _ready.pop(name, None)
     e = _lockfile()["engines"][name]
     d = engine_dir(name)
-    if head_commit(d) != e["commit"]:
+    if head_commit(d) != e["commit"] and not _place_bundled(name, e, d):   # the zip's own copy first: no network
         _fetch_engine(e, d)
     if e.get("patch"):
         _patch(e).apply(d)
@@ -229,7 +230,7 @@ def ensure_env(e: dict, st: dict | None = None) -> Path:
         r = subprocess.run([str(a) for a in argv], capture_output=True, text=True, encoding="utf-8", errors="replace",
                            env=env, cwd=str(config.ROOT), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode != 0:
-            raise RuntimeError(f"学習エンジンの環境（envs\{e['env']}）を作れませんでした: {(r.stderr or r.stdout)[-800:]}")
+            raise RuntimeError(f"学習エンジンの環境（envs\\{e['env']}）を作れませんでした: {(r.stderr or r.stdout)[-800:]}")
         return r.stdout
 
     (d / ENV_MARK).unlink(missing_ok=True)   # not ready until all of it is in
@@ -252,6 +253,7 @@ def ensure_env(e: dict, st: dict | None = None) -> Path:
 PPM = "ComfyUI-ppm"
 MOSS_EDIT = "ComfyUI-Moss-Image-Edit-Native"   # MOSS-Image edit LoRAs (instruction editing from a source image)
 RGTHREE = "rgthree-comfy"   # rgthree's nodes in workflows read from images (SDXL Empty Latent Image ...)
+SNAPREF_MOSS = "SnapRef-Moss"   # MOSS-Image reference pictures (ArcAnima/SnapRef, its folder comfyui_nodes/snapref_moss)
 _tried: set[str] = set()
 
 
@@ -269,31 +271,40 @@ def ensure_ppm() -> bool:
     return ensure_node(PPM)
 
 
+def _place_bundled(name: str, e: dict, d: Path) -> bool:
+    """The zip's own copy of an engine (engines/bundled/<name>) put at d, when it is the pinned commit.  False: there
+    is no such copy, it is another commit, or d is a git checkout (updated by git instead)."""
+    src = bundled_dir(name)
+    mark = src / BUNDLE_MARK
+    bundled = mark.read_text(encoding="utf-8").strip() if mark.is_file() else None   # no bundled copy: fetched
+    if (d / ".git").exists() or bundled != e["commit"]:
+        return False
+    # copied under another name first: a copy cut off halfway (the app closed) must not be left in place looking
+    # ready (its BUNDLE_MARK may already be there).  ".disabled": ComfyUI skips such folders in custom_nodes
+    tmp = d.with_name(d.name + ".copying.disabled")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, tmp)
+    if d.exists():
+        shutil.rmtree(d)   # an older bundled copy
+    os.replace(tmp, d)
+    return True
+
+
 def ensure_node(name: str) -> bool:
-    """A custom node pack (ComfyUI-ppm: NegPip, Attention Couple, ...; ComfyUI-Moss-Image-Edit-Native) is put in
-    place the first time ComfyUI starts: copied from the zip's bundled copy when it is the pinned commit, else
-    fetched from GitHub as a zip (small, no pip packages; no git needed).  Tried once per run: when neither works,
-    generation goes on without it."""
+    """A custom node pack (ComfyUI-ppm: NegPip, Attention Couple, ...; ComfyUI-Moss-Image-Edit-Native; SnapRef Moss)
+    is put in place the first time ComfyUI starts: copied from the zip's bundled copy when it is the pinned commit,
+    else fetched from GitHub as a zip (small; no git needed).  From the bundled copy nothing else is done: the pip
+    packages an engine lists come with the catalog entry that needs them (install_engine).  Tried once per run:
+    when neither works, generation goes on without it."""
     if engine_ready(name):
         return True
     if name not in _tried:
         _tried.add(name)
-        e, d, src = _lockfile()["engines"][name], engine_dir(name), bundled_dir(name)
+        e, d = _lockfile()["engines"][name], engine_dir(name)
         try:
-            mark = src / BUNDLE_MARK
-            bundled = mark.read_text(encoding="utf-8").strip() if mark.is_file() else None   # no bundled copy: fetched
-            if not (d / ".git").exists() and bundled == e["commit"]:
-                # copied under another name first: a copy cut off halfway (the app closed) must not be left in
-                # place looking ready (its BUNDLE_MARK may already be there).  ".disabled": ComfyUI skips such
-                # folders in custom_nodes
-                tmp = d.with_name(d.name + ".copying.disabled")
-                if tmp.exists():
-                    shutil.rmtree(tmp)
-                shutil.copytree(src, tmp)
-                if d.exists():
-                    shutil.rmtree(d)   # an older bundled copy (a git checkout is updated by git instead)
-                os.replace(tmp, d)
-            else:
+            if not _place_bundled(name, e, d):
                 install_engine(name)
         except Exception as ex:
             print(f"LoRAtelier: {name} を用意できませんでした（{ex}）", flush=True)
@@ -350,9 +361,36 @@ def _comfy_existing(names: list[str], gb: float) -> Path | None:
 MAIN_KEYS = ("ckpt", "gen", "turbo")   # the model itself; a text encoder / VAE is shared by other models of the family
 
 
+_addon_hit: dict[str, tuple] = {}   # addon entry id -> (time, its files' places or None)
+
+
+def addon_files(entry: dict) -> dict | None:
+    """Where the files of an "addon" catalog entry are (key -> path), None when one is missing.  An addon is not a
+    model: its files serve every model of a family (a reference adapter).  Each file is looked for in its own
+    folder, else anywhere under models/ (asked on every redraw of the catalog: kept for a few seconds)."""
+    hit = _addon_hit.get(entry["id"])
+    if hit and time.time() - hit[0] < 10:
+        return hit[1]
+    out = {}
+    for key, f in entry["files"].items():
+        name = _save_name(f)
+        here = config.MODELS_DIR / f[3] / name
+        found = here if here.is_file() and _whole(here, f[2]) else _existing([name], f[2])
+        if not found:
+            out = None
+            break
+        out[key] = str(found)
+    _addon_hit[entry["id"]] = (time.time(), out)
+    return out
+
+
 def installed(entry: dict, models: list[dict] | None = None) -> dict | None:
     """The registered model that holds this catalog entry's main file, if any.  models: registry.list() taken once
-    by a caller that asks for many entries."""
+    by a caller that asks for many entries.  An "addon" entry: {"id": "addon", "files": ...} when its files are there."""
+    if entry.get("addon"):
+        files = addon_files(entry)
+        return {"id": "addon", "files": files} if files else None
+
     def main(files: dict) -> dict:
         return {k: f for k, f in files.items() if k in MAIN_KEYS}
     # the model's own file only: another model of the same family (a fine-tune registered with the family's usual
@@ -549,7 +587,8 @@ def start(cid: str, token: str | None = None, choices: dict | None = None) -> di
         raise KeyError(cid)
     if entry.get("deferred"):
         raise ValueError(entry.get("note") or "このモデルは現在追加できません。")
-    if entry.get("needs_model") and not any(m.get("variant") == entry["variant"] for m in registry.list()):
+    same = (lambda m: m.get("family") == entry["family"]) if entry.get("addon") else (lambda m: m.get("variant") == entry["variant"])
+    if entry.get("needs_model") and not any(same(m) for m in registry.list()):
         raise ValueError(entry["needs_model"])   # an add-on with nothing to add it to: do not download it in vain
     with _lock:
         if _state.get(cid, {}).get("state") == "running":
@@ -580,16 +619,20 @@ def _work(entry: dict, sources: dict, token: str | None, st: dict) -> None:
             hit = _comfy_existing([name, *entry.get("aliases", {}).get(key, [])], gb)
             if hit:   # ComfyUI has it: one copy on disk (hard link), or used where it is on another drive
                 from .linking import same_drive
-                files[key] = str(hit)
+                linked = False
                 if same_drive(hit, dest):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         os.link(hit, dest)
-                        files[key] = str(dest)
+                        linked = True
                     except OSError:
                         pass   # a drive without hard links (exFAT, FAT32): used where it is, as on another drive
-                st["done_bytes"] += hit.stat().st_size
-                continue
+                # an addon's files are found by looking in the folders under models/ (they are in no model's record):
+                # one that cannot be linked there is downloaded
+                if linked or not entry.get("addon"):
+                    files[key] = str(dest if linked else hit)
+                    st["done_bytes"] += hit.stat().st_size
+                    continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             free = shutil.disk_usage(dest.parent).free / 1e9
             need = max(0.0, gb - _part_gb(repo, path, dest))   # what an interrupted download already fetched is there
@@ -609,6 +652,13 @@ def _work(entry: dict, sources: dict, token: str | None, st: dict) -> None:
         if needs.get("tokenizers"):
             st["message"] = "学習用のトークナイザーを取得中"
             fetch_tokenizers(needs["tokenizers"])
+        if entry.get("addon"):   # not a model: the files are found in their folders when they are used
+            _addon_hit.pop(entry["id"], None)
+            from .models import library
+            library.forget_refs()   # the adapter just fetched is found at the next look
+            st.update(state="done", message="完了")
+            bus.publish("download", id=entry["id"], state=st["state"])
+            return
         if "te" not in files and files.get("train_te"):   # training files alone: generation uses the bf16 encoder too
             files["te"] = files["train_te"]
         m = installed(entry)
@@ -641,7 +691,83 @@ def catalog_view() -> list[dict]:
         rec = {k: recommend(c, k) for k in c.get("choices", {})}
         files = resolve_files(c, rec)
         out.append({**c, "files": files, "size_gb": round(sum(f[2] for f in files.values()), 1), "recommended": rec,
-                    "installed_model": m["id"] if m else None, "dl": _state.get(c["id"]), "train": trainable(c["variant"]),
+                    "installed_model": m["id"] if m else None, "dl": _state.get(c["id"]),
+                    "train": trainable(c["variant"]) if c.get("variant") else False,
                     # what worked with it on this PC (an add-on to a model has no record of its own)
-                    "checked": (m.get("checked") or {}) if m and not c.get("merge") else None})
+                    "checked": (m.get("checked") or {}) if m and not (c.get("merge") or c.get("addon")) else None})
     return out
+
+
+# ------------------------------------------------------------------ ComfyUI speedup packages (Triton + SageAttention)
+_speedup_lock = threading.Lock()
+_speedup: dict = {"state": "idle", "message": "", "error": None}
+COMFY_TRITON_PIN = "triton-windows==3.4.0.post21"
+
+
+def speedup_state() -> dict:
+    from .evaluate import attention_installed
+    with _speedup_lock:
+        st = dict(_speedup)
+    st["installed"] = attention_installed()
+    return st
+
+
+def start_comfy_speedup(include_sage: bool = True) -> dict:
+    """Install triton-windows (for torch.compile / Inductor) and optionally sageattention into envs/comfy."""
+    from .evaluate import comfy
+    from .gpu import gpu
+    if not config.COMFY_PYTHON.exists():
+        raise RuntimeError("ComfyUI の環境（envs\\comfy）が見つかりません。先に setup.bat を実行してください。")
+    if gpu.owner is not None:
+        raise RuntimeError(f"現在「{gpu.owner}」が実行中のため導入できません。終わってから実行してください。")
+    with _speedup_lock:
+        if _speedup.get("state") == "running":
+            return speedup_state()
+        _speedup.update(state="running", message="ComfyUI を停止して導入を準備しています…", error=None, started=time.time())
+    bus.publish("download", id="comfy_speedup", state="running")
+
+    def run():
+        try:
+            comfy.stop()
+            py = str(config.COMFY_PYTHON)
+            uv = _uv()
+            env = _uv_env()
+
+            def pip_install(*pkgs: str, only_binary: bool = False):
+                cmd = [uv, "pip", "install", "--python", py]
+                if only_binary:
+                    cmd += ["--only-binary", ":all:"]
+                cmd += list(pkgs)
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   env=env, cwd=str(config.ROOT),
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                return r
+
+            with _speedup_lock:
+                _speedup["message"] = "triton-windows を導入しています（torch.compile / SageAttention 用）…"
+            r = pip_install(COMFY_TRITON_PIN)
+            if r.returncode != 0:
+                raise RuntimeError(f"triton-windows の導入に失敗しました: {(r.stderr or r.stdout)[-600:]}")
+
+            if include_sage:
+                with _speedup_lock:
+                    _speedup["message"] = "sageattention を導入しています…"
+                r2 = pip_install("sageattention", only_binary=True)
+                if r2.returncode != 0:
+                    r2 = pip_install("sageattention")
+                if r2.returncode != 0:
+                    tail = (r2.stderr or r2.stdout)[-500:]
+                    raise RuntimeError(
+                        "triton-windows は導入できましたが、sageattention の自動導入に失敗しました"
+                        "（Windows 向けビルド済み wheel がない環境では、PyTorch/CUDA に合う wheel を別途入れる必要があります）: "
+                        + tail
+                    )
+            with _speedup_lock:
+                _speedup.update(state="done", message="導入が完了しました。次回の生成から使えます。", error=None)
+        except Exception as e:
+            with _speedup_lock:
+                _speedup.update(state="failed", message="失敗", error=str(e))
+        bus.publish("download", id="comfy_speedup", state=_speedup["state"])
+
+    threading.Thread(target=run, daemon=True, name="comfy-speedup").start()
+    return speedup_state()

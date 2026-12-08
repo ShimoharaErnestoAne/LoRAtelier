@@ -63,12 +63,16 @@ def _dhash(gray: Image.Image, size: int = 8) -> int:
     return int("".join("1" if b else "0" for b in bits), 2)
 
 
+_K32 = np.arange(32)
+_DCT_32 = np.cos(np.pi * (2 * _K32[None, :] + 1) * _K32[:, None] / 64.0)  # precomputed 32x32 DCT-II basis
+_IJG_STD = np.array([16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+                     14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+                     49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99], dtype=np.float64)
+
+
 def _phash(gray: Image.Image) -> int:
     a = np.asarray(gray.resize((32, 32), Image.Resampling.LANCZOS), dtype=np.float64)
-    n = 32
-    k = np.arange(n)
-    dct = np.cos(np.pi * (2 * k[None, :] + 1) * k[:, None] / (2 * n))  # DCT-II basis
-    d = dct @ a @ dct.T
+    d = _DCT_32 @ a @ _DCT_32.T
     low = d[:8, :8].flatten()
     med = np.median(low[1:])
     return int("".join("1" if v > med else "0" for v in low), 2)
@@ -89,12 +93,9 @@ def _jpeg_quality(img: Image.Image) -> int | None:
     q = getattr(img, "quantization", None)
     if not q or 0 not in q:
         return None
-    std = np.array([16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
-                    14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
-                    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99], dtype=np.float64)
     table = np.array(q[0][:64], dtype=np.float64)
     # IJG: table = floor((std * scale + 50) / 100); invert per-coefficient and take the median
-    scale = np.median((table * 100 - 50) / std)
+    scale = np.median((table * 100 - 50) / _IJG_STD)
     if scale <= 0:
         return 100
     quality = (200 - scale) / 2 if scale <= 100 else 5000 / scale

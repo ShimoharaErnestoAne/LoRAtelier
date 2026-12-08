@@ -1,6 +1,7 @@
 """HTTP API + static UI.  Bound to 127.0.0.1 only; no share links."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -19,13 +20,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 
-from . import captions, config, generate, judge, masks, presets, promptkeep, runcompare
+from . import captions, config, fastcheck, generate, judge, masks, presets, promptkeep, runcompare
 from .analysis import ANALYZER_VERSION, Analyzer, worker
 from .events import bus
 from .evaluate import EXTRA_MODELS_KEY, MAX_EXTRA_MODELS, _extra_spec, comfy, default_spec, prompt_sets, run_eval, run_prompts
 from .export import export as do_export
 from .gpu import gpu, query_gpus
-from . import addons, i2tlink, imagegen, linking, loraconf, moss_catalog, multichar, pipeline, projectio, promptedit, relocate, remote, traincache
+from . import addons, i2tlink, imagegen, linking, loraconf, moss_catalog, multichar, pipeline, projectio, promptedit, relocate, remote, routes_extra, traincache
 from .models import FAMILY_FILES, FAMILY_LABEL, VARIANTS, catalog_entry, detect, hasher, library, registry, trainable
 from .store import ProjectManager, ProjectMoving
 from .training import (ACTIVE, QUEUE_FILE, STATUS_LABEL, Job, Runner, create_run, model_train_errors, preflight, resume_block_reason,
@@ -165,11 +166,11 @@ def status():
         "gpus": gpus_cached(), "worker": worker.status, "worker_available": worker.available(),
         "comfy_available": comfy.available(), "train_env": config.TRAIN_PYTHON.exists(),
         "analysis_queue": analyzer.queue_size(), "gpu_owner": gpu.owner,
-        "job": {"project": cur.project.id, "run": cur.run_id, "progress": _copy(cur.progress),
+        "job": {"project": cur.project.id, "run": cur.run_id, "progress": _copy(cur),
                 "kind": (cv := _current_view(cur))["kind"], "message": cv["message"]} if cur else None,
         "queue_paused": runner.paused,
         "blur_images": config.settings().get("blur_images", False), "keep_train_cache": traincache.keep(),
-        "queued": [{"project": j.project.id, "run": j.run_id} for j in runner.jobs],
+        "queued": [{"project": j.project.id, "run": j.run_id} for j in runner.waiting()],
         "first_run_done": bool(config.settings().get("models")),   # no file checks: asked every 4 s
         "downloads": sum(1 for d in _downloads_view() if d["state"] == "running"),
         "boot": BOOT, "can_restart": LAUNCH is not None,
@@ -184,10 +185,18 @@ LAUNCH: dict | None = None   # how this server was started (set by __main__; Non
 _folder_imports = {"n": 0}   # folder imports copying files now (asked about before a restart)
 
 
-def _copy(progress):
-    """A running job's progress as the answer carries it: the runner thread adds keys to the live dict, and a dict
-    that grows while it is being written out as JSON fails the request."""
-    return dict(progress) if isinstance(progress, dict) else progress
+def _copy(job_or_progress):
+    """A running job's progress as the answer carries it: the runner / watch_vram threads mutate the live dict,
+    so taking a copy under the job's lock prevents RuntimeError during JSON serialization."""
+    if hasattr(job_or_progress, "progress_copy"):
+        return job_or_progress.progress_copy()
+    if hasattr(job_or_progress, "progress"):
+        lock = getattr(job_or_progress, "lock", None)
+        if lock is not None:
+            with lock:
+                return dict(job_or_progress.progress) if isinstance(job_or_progress.progress, dict) else job_or_progress.progress
+        return dict(job_or_progress.progress) if isinstance(job_or_progress.progress, dict) else job_or_progress.progress
+    return dict(job_or_progress) if isinstance(job_or_progress, dict) else job_or_progress
 
 
 def _restart_losses() -> list[str]:
@@ -200,7 +209,7 @@ def _restart_losses() -> list[str]:
         where = f"「{v['project_name']}」の" if v["project_name"] and v["kind"] != "imagegen" else ""
         out.append(f"{where}{what}が途中で止まります" + ("（再起動後は「中断」になり、保存した地点があれば学習の履歴から続きを再開できます）"
                                                     if v["kind"] == "train" else ""))
-    waiting = [j for j in runner.jobs if getattr(j, "task", None) is not None]
+    waiting = [j for j in runner.waiting() if getattr(j, "task", None) is not None]
     if waiting:
         out.append(f"順番待ちの画像の生成・比較画像 {len(waiting)} 件は、再起動後に自動では始まりません（予約した学習は順番待ちのまま残ります）")
     dl = sum(1 for d in _downloads_view() if d["state"] == "running")
@@ -259,20 +268,23 @@ def _downloads_view() -> list[dict]:
 
 
 @app.get("/api/events")
-def events(request: Request):
-    q = bus.subscribe()
+async def events(request: Request):
+    loop = asyncio.get_running_loop()
+    q = bus.subscribe_async(loop)
 
-    def gen():
+    async def gen():
         try:
             yield "retry: 2000\n\n"
             while not getattr(q, "dropped", False):   # dropped as too slow: end, so the browser connects again
+                if await request.is_disconnected():
+                    break
                 try:
-                    msg = q.get(timeout=15)
+                    msg = await asyncio.wait_for(q.get(), timeout=15)
                     yield f"data: {msg}\n\n"
-                except queue.Empty:
+                except asyncio.TimeoutError:
                     yield ": ping\n\n"
         finally:
-            bus.unsubscribe(q)
+            bus.unsubscribe_async(q)
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
@@ -1148,7 +1160,7 @@ def preview(pid: str, iid: int):
             raise HTTPException(404, "元画像が見つかりません")
         with Image.open(src) as x:
             x.load()
-            x = ImageOps.exif_transpose(x).convert("RGB")
+            x = masks.on_white(ImageOps.exif_transpose(fastcheck.to_8bit(x)))
             x.thumbnail((1600, 1600))
             tmp = cache.with_name(f"{cache.name}.{uuid.uuid4().hex[:8]}.tmp")   # never serve a half-written file
             x.save(tmp, "WEBP", quality=88)
@@ -1190,7 +1202,7 @@ def mask_preview(pid: str, iid: int):
         raise HTTPException(404, "マスクがまだありません")
     with Image.open(p.source_path(im)) as img:
         img.load()
-        img = ImageOps.exif_transpose(img).convert("RGB")
+        img = masks.on_white(ImageOps.exif_transpose(fastcheck.to_8bit(img)))
     img.thumbnail((1024, 1024))
     with Image.open(f) as m:
         m = m.convert("L").resize(img.size, Image.BILINEAR)
@@ -1766,7 +1778,7 @@ def comfy_link_apply():
     sc = linking.scan_state()
     if sc.get("state") != "done":
         raise HTTPException(400, "先に「重複を調べる」を実行してください")
-    if runner.current or runner.jobs:
+    if runner.current or runner.waiting():
         raise HTTPException(409, "学習や生成の実行中・順番待ちの間はまとめられません。終わってからもう一度押してください。")
     res = linking.link_duplicates(sc["items"])
     linking.start_scan()   # show the new state
@@ -1938,7 +1950,7 @@ def imagegen_state(limit: int = 30):
     return {"form": form, "history": hist, "history_more": len(full) - len(hist), "default_sampling": ds, "edit": edit,
             "native": imagegen.native_size(model), "size": imagegen.size_limits(model), "check": chk["errors"], "notes": chk["notes"],
             "presets": _presets_view(full), "attention": imagegen.attention_installed(),
-            "workflow": _workflow_view(form.get("workflow"))}
+            "workflow": _workflow_view(form.get("workflow")), "ref": imagegen.ref_view(form, model)}
 
 
 def _workflow_view(wid) -> dict | None:
@@ -2007,18 +2019,20 @@ def imagegen_preset_delete(pid: str):
 
 
 _IG_FORM_KEYS = ("model_id", "loras", "positive", "negative", "width", "height", "count", "seed", "sampling", "init_image", "denoise",
-                 "regions", "vae", "te", "attention", "workflow", "workflow_offer")   # what the image generation form keeps
+                 "regions", "vae", "te", "attention", "workflow", "workflow_offer", "ref")   # what the image generation form keeps
 
 
 @app.put("/api/imagegen/form")
 def imagegen_form(body: dict):
     form = {k: body.get(k) for k in _IG_FORM_KEYS if k in body}
+    if "ref" in form:   # 参照画像: kept in its one shape (None: no picture chosen)
+        form["ref"] = imagegen.snapref.clean(form["ref"])
     imagegen.save_form(form)
     model = registry.get(form.get("model_id") or "")
     chk = imagegen.check(form)
     ds, edit = imagegen.request_sampling(model, form)
     return {"check": chk["errors"], "notes": chk["notes"], "default_sampling": ds, "edit": edit,
-            "native": imagegen.native_size(model), "size": imagegen.size_limits(model)}
+            "native": imagegen.native_size(model), "size": imagegen.size_limits(model), "ref": imagegen.ref_view(form, model)}
 
 
 @app.put("/api/ui")
@@ -2195,6 +2209,25 @@ def imagegen_init_image(fname: str):
     return FileResponse(f, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
 
 
+@app.post("/api/imagegen/ref")
+async def imagegen_ref(request: Request):
+    """A reference picture (参照画像, SnapRef; the raw file as the body).  Its transparency is kept."""
+    from starlette.concurrency import run_in_threadpool
+    data = await _read_image_body(request, 100)
+    try:
+        return await run_in_threadpool(imagegen.save_ref, data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/imagegen/ref/{fname}")
+def imagegen_ref_image(fname: str):
+    f = imagegen.ref_file(fname)
+    if not f:
+        raise HTTPException(404)
+    return FileResponse(f, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
 def _stem(name: str) -> str:
     """A file name as the other tools write it ("SDXL\\foo.safetensors", "foo") -> "foo" for matching."""
     base = re.split(r"[\\/]", str(name or ""))[-1]
@@ -2229,7 +2262,8 @@ def _pnginfo_form(data: bytes) -> dict:
                 "sampling": s.get("sampling_overrides") or {}, "init_image": s.get("init_image"), "denoise": s.get("denoise"),
                 "regions": {"left": s["regions"][0], "right": s["regions"][1]} if s.get("regions") else None,
                 "vae": s.get("vae") or "", "te": s.get("te") or "", "attention": s.get("attention") or "",
-                "workflow": s.get("workflow") or "", "workflow_offer": s.get("workflow") or ""}
+                "workflow": s.get("workflow") or "", "workflow_offer": s.get("workflow") or "",
+                "ref": imagegen.snapref.clean(s.get("ref"))}
         missing = []
         if s.get("workflow") and not s.get("model_id"):
             form.pop("model_id")   # made by running a workflow as it is: no model of the list was used (the form's stays)
@@ -2329,12 +2363,8 @@ def _clean_jpeg(f: Path) -> bytes:
     import io
     with Image.open(f) as im:
         im.load()
-        if im.mode in ("RGBA", "LA", "P"):
-            im = im.convert("RGBA")
-            bg = Image.new("RGB", im.size, (255, 255, 255))
-            bg.paste(im, mask=im.getchannel("A"))
-            im = bg
-        px = Image.frombytes("RGB", im.size, im.convert("RGB").tobytes())
+        im = masks.on_white(fastcheck.to_8bit(im))
+        px = Image.frombytes("RGB", im.size, im.tobytes())
     out = io.BytesIO()
     px.save(out, "JPEG", quality=95, subsampling=0)
     return out.getvalue()
@@ -2448,7 +2478,8 @@ def _plan_with(p):
         if sm["small"]:
             pf["warnings"].append(f"{sm['small']} 枚は{what}として見つかった範囲がとても小さい画像です。素材の画面でマスクを確かめてください。")
     return {"model": model, "used": len(used), "defaults": d, "values": values, "changed": changed, "mask": mp,
-            "fields": presets.FIELDS, "preflight": pf, "preset_version": presets.PRESET_VERSION,
+            "fields": presets.FIELDS, "optimizer_presets": presets.optimizer_presets(model["family"]),
+            "preflight": pf, "preset_version": presets.PRESET_VERSION,
             "relative": {k: ov[k] for k in ("steps_scale", "save_count") if ov.get(k)},
             "imported": meta.get("settings_import")}, used, members
 
@@ -2491,7 +2522,7 @@ def enhance_preview(pid: str, iid: int, side: str = "partner"):
         raise HTTPException(404, "元画像が見つかりません")
     with Image.open(src) as img:
         img.load()
-        img = ImageOps.exif_transpose(img).convert("RGB")
+        img = masks.on_white(ImageOps.exif_transpose(fastcheck.to_8bit(img)))
     if im.get("crop"):
         img = img.crop(tuple(int(v) for v in im["crop"]))
     # process at a size close to training (long side ~1024) so the strength of the effect looks the same
@@ -2722,9 +2753,10 @@ def _num_after(label: str) -> int | None:
 def _current_view(j) -> dict:
     """The running job with what it is doing (message, fraction 0-1 or None) and how it can be stopped."""
     v = _job_view(j)
-    msg, frac, controls = (j.progress or {}).get("message"), None, []
+    pr_snap = _copy(j) or {}
+    msg, frac, controls = pr_snap.get("message"), None, []
     if v["kind"] == "train":
-        pr = j.progress or {}
+        pr = pr_snap
         if pr.get("total") and pr.get("step") is not None:
             frac = min(1.0, pr["step"] / pr["total"])
         if pr.get("phase") == "evaluating":
@@ -2747,7 +2779,7 @@ def _current_view(j) -> dict:
         controls = [{"action": "pause", "label": "一時停止", "title": "今の 1 枚が終わったら止まります。素材の画面の「再開」で続きから生成できます"},
                     {"action": "stop", "label": "中止", "title": "すぐに止めます。生成済みの画像は残ります", "danger": True}]
     elif v["kind"] == "eval":
-        pr = j.progress or {}
+        pr = pr_snap
         if pr.get("total"):
             frac, msg = min(1.0, (pr.get("step") or 0) / pr["total"]), pr.get("message")
         else:
@@ -2762,7 +2794,7 @@ def _current_view(j) -> dict:
         controls = [{"action": "stop", "label": "中止", "danger": True}]
     if msg in (None, "", "待機中") and v["kind"] != "train":
         msg = "実行中"
-    return {**v, "progress": _copy(j.progress), "message": msg, "fraction": frac, "controls": controls}
+    return {**v, "progress": pr_snap, "message": msg, "fraction": frac, "controls": controls}
 
 
 @app.get("/api/queue")
@@ -2974,7 +3006,7 @@ def runs(pid: str):
         evals = [dict(e) for e in p.q("SELECT id, created, status, error FROM evals WHERE run_id=? ORDER BY id", (r["id"],))]
         out.append({"id": r["id"], "name": r["name"], "created": r["created"], "ended": r["ended"], "status": r["status"],
                     "status_label": STATUS_LABEL.get(r["status"], r["status"]),
-                    "progress": _copy(live.progress) if live else r["progress"], "error": json.loads(r["error"]) if r["error"] else None,
+                    "progress": _copy(live) if live else r["progress"], "error": json.loads(r["error"]) if r["error"] else None,
                     "values": cfg.get("values"), "changed": cfg.get("changed"), "n_images": len(cfg.get("items", [])),
                     "model": (cfg.get("model") or {}).get("name"), "model_id": (cfg.get("model") or {}).get("id"),
                     "model_family": (cfg.get("model") or {}).get("family"), "engine": cfg.get("engine"),
@@ -3067,29 +3099,7 @@ def run_delete(pid: str, rid: int):
     return {"deleted": rid}
 
 
-@app.get("/api/app_logs")
-def app_logs():
-    return projectio.app_logs()
-
-
-@app.get("/api/app_logs/zip")
-def app_logs_zip():
-    from fastapi.responses import Response
-    return Response(projectio.app_logs_zip(), media_type="application/zip",
-                    headers={"Content-Disposition": f"attachment; filename=\"LoRAtelier_logs_{time.strftime('%Y%m%d-%H%M%S')}.zip\""})
-
-
-@app.get("/api/app_logs/{name}")
-def app_log_tail(name: str, tail: int = 300):
-    try:
-        return projectio.app_log_tail(name, max(1, min(tail, 2000)))
-    except ValueError:
-        raise HTTPException(404, "そのログはありません")
-
-
-@app.post("/api/app_logs/clear")
-def app_logs_clear():
-    return projectio.clear_app_logs()
+app.include_router(routes_extra.build_router(P))
 
 
 @app.get("/api/projects/{pid}/runs/{rid}/log")
@@ -3394,7 +3404,7 @@ def exports(pid: str):
 def index():
     # version the scripts by file time so the browser never keeps an old app.js after an update
     html = (config.STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    for f in ("app.js", "style.css", "i2t.js"):
+    for f in ("app.js", "style.css", "i2t.js", "extra_ui.js"):
         v = int((config.STATIC_DIR / f).stat().st_mtime)
         html = html.replace(f'"/static/{f}"', f'"/static/{f}?v={v}"')
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})

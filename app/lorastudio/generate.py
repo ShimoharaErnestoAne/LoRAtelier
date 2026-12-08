@@ -698,9 +698,9 @@ def gen_source_dir(project) -> Path:
 
 def build_graph(model: dict, staged: dict, loras: list[tuple[str, float]], prompt: str, negative: str, seed: int,
                 width: int, height: int, sampling: dict, prefix: str, init: dict | None = None,
-                regions: list[str] | None = None) -> dict:
+                regions: list[str] | None = None, ref: dict | None = None, batch_size: int = 1) -> dict:
     return build_t2i(model, staged, loras, prompt, negative, seed, width, height, sampling, prefix, lora_clip=True, init=init,
-                     regions=regions)
+                     regions=regions, ref=ref, batch_size=batch_size)
 
 
 def stage_model_files(model: dict) -> dict:
@@ -871,15 +871,17 @@ def run_batch(project, bid: int):
         if sampling.get("fast") in FAST_SLOTS and FAST_SLOTS[sampling["fast"]] not in staged:
             # the fast LoRA was removed after this batch was made: its few steps / CFG 1 need it
             sampling = {**sampling, **SAMPLING.get(model["family"], {}), "fast": "off"}
+        from .evaluate import apply_perf_sampling
+        sampling = apply_perf_sampling(sampling, for_job="generate")
         loras = [(_stage("loras", lo["path"]), lo.get("strength", 1.0)) for lo in spec["loras"]]
+        comfy._next_job = "generate"
         comfy.ensure_started()
         log0 = comfy.log_size()
-        for idx in todo:
-            flag = control.get(project.id, bid)
-            if flag in ("pause", "stop"):
-                break
-            shot = spec["shots"][idx]
-            seed = spec["seed"] + idx
+        prefix = f"lsgen_{project.id[:20]}_b{bid}"
+
+        def _make_shot_graph(shot_idx: int):
+            shot = spec["shots"][shot_idx]
+            seed = spec["seed"] + shot_idx
             if shot.get("subject"):   # style material
                 prompt = compose_style_prompt(spec["positive"], shot, spec["prompt_style"], model.get("variant"))
                 w, h = style_size(model, shot)
@@ -891,31 +893,53 @@ def run_batch(project, bid: int):
                                             spec["positive"])
             init = None
             if spec.get("init_images"):
-                src = source_file(gen_source_dir(project), spec["init_images"][idx % len(spec["init_images"])])
+                src = source_file(gen_source_dir(project), spec["init_images"][shot_idx % len(spec["init_images"])])
                 if not src:
                     raise RuntimeError("元画像が見つかりません（消された可能性があります）")
                 init = {"image": stage_comfy_input(src), "denoise": spec["denoise"]}
-            g = build_graph(model, staged, loras, prompt, negative, seed, w, h, sampling,
-                            f"lsgen_{project.id[:20]}_b{bid}", init=init)
-            try:
-                imgs = comfy.run_prompt(g)
-            except RuntimeError:
-                if control.get(project.id, bid) == "stop":
+            g = build_graph(model, staged, loras, prompt, negative, seed, w, h, sampling, prefix, init=init)
+            return shot, seed, prompt, g
+
+        pipeline = comfy.running() and "run_prompt" not in comfy.__dict__
+        queued_pid: str | None = None
+        try:
+            for pos, idx in enumerate(todo):
+                flag = control.get(project.id, bid)
+                if flag in ("pause", "stop"):
                     break
-                raise
-            name = f"{idx:03d}_s{seed}.png"
-            take_output(imgs[0], out_dir / name)
-            project.q("INSERT INTO gen_images(batch_id, idx, file, seed, prompt, shot, picked, created) VALUES(?,?,?,?,?,?,1,?)",
-                      (bid, idx, name, seed, prompt, json.dumps(shot), time.time()))
-            n_done += 1
-            if n_done == 1 and loras:
-                warn = comfy.lora_warnings(log0)
-                if warn:
-                    raise RuntimeError(f"LoRA の一部を読み込めませんでした（{len(warn)} 件）。この生成モデルに合わない LoRA の可能性があります。")
-            el = time.time() - t0
-            left = len(todo) - n_done
-            _progress(project, bid, len(done) + n_done, len(spec["shots"]),
-                      int(el / n_done * left) if n_done >= 2 else None)
+                shot, seed, prompt, g = _make_shot_graph(idx)
+                try:
+                    if queued_pid is not None:
+                        pid, queued_pid = queued_pid, None
+                        imgs = comfy.wait_prompt(pid)
+                    else:
+                        imgs = comfy.run_prompt(g)
+                except RuntimeError:
+                    if control.get(project.id, bid) == "stop":
+                        break
+                    raise
+                if n_done == 0 and loras:
+                    warn = comfy.lora_warnings(log0)
+                    if warn:
+                        raise RuntimeError(f"LoRA の一部を読み込めませんでした（{len(warn)} 件）。この生成モデルに合わない LoRA の可能性があります。")
+                # Overlap next shot execution with local file move + DB write + progress publish
+                if pipeline and pos + 1 < len(todo) and control.get(project.id, bid) not in ("pause", "stop"):
+                    try:
+                        _, _, _, g_next = _make_shot_graph(todo[pos + 1])
+                        queued_pid = comfy.queue_prompt(g_next)
+                    except Exception:
+                        queued_pid = None
+                name = f"{idx:03d}_s{seed}.png"
+                take_output(imgs[0], out_dir / name)
+                project.q("INSERT INTO gen_images(batch_id, idx, file, seed, prompt, shot, picked, created) VALUES(?,?,?,?,?,?,1,?)",
+                          (bid, idx, name, seed, prompt, json.dumps(shot), time.time()))
+                n_done += 1
+                el = time.time() - t0
+                left = len(todo) - n_done
+                _progress(project, bid, len(done) + n_done, len(spec["shots"]),
+                          int(el / n_done * left) if n_done >= 2 else None)
+        finally:
+            comfy.discard_prompt(queued_pid)
     except Exception as e:
         _set_status(project, bid, "failed", f"生成に失敗しました: {e}")
         comfy.after_failure(e)

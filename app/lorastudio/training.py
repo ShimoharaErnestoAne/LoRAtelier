@@ -23,7 +23,7 @@ from pathlib import Path
 import toml
 from PIL import Image, ImageOps
 
-from . import config, masks, multichar, presets, traincache
+from . import config, fastcheck, masks, multichar, presets, traincache
 from .events import bus
 from .gpu import gpu, query_gpus, shared_gpu_memory_gb, system_ram_gb
 from .models import FAMILY_ENGINE, VARIANTS, hasher, library, registry
@@ -392,11 +392,14 @@ RAW_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}   # files sd-scripts and mu
 def needs_prep(src: Path) -> bool:
     """True when the engines would not see the file as the app shows it: they apply no EXIF rotation (phone
     photos would be learnt sideways), drop the alpha channel (transparent parts become the colour under them,
-    usually black, while the analysis composites them on white), and skip TIFF / GIF."""
+    usually black, while the analysis composites them on white), clip 16-bit / 32-bit greyscale pixels above
+    255 to solid white, and skip TIFF / GIF."""
     if src.suffix.lower() not in RAW_EXT:
         return True
     try:
         with Image.open(src) as im:
+            if im.mode in fastcheck.HIGH_BIT_MODES:
+                return True
             if im.mode in ("RGBA", "LA", "PA", "P") or "transparency" in im.info:
                 return im.mode != "P" or "transparency" in im.info
             return im.getexif().get(0x0112, 1) != 1
@@ -415,7 +418,7 @@ def _export_image(src: Path, dest: Path, crop, prep: bool = False, fit: int | No
             return
     with Image.open(src) as im:
         im.load()
-        im = ImageOps.exif_transpose(im)
+        im = ImageOps.exif_transpose(fastcheck.to_8bit(im))
         if crop:
             im = im.crop(tuple(int(v) for v in crop))
         im = masks.on_white(im)
@@ -687,6 +690,8 @@ def build_commands(snap: dict, run_dir: Path, resume: str | None) -> list[tuple[
                        timestep_sampling="sigmoid", discrete_flow_shift=1.0, qwen_image_vae_2d=True)
             if int(v.get("blocks_to_swap", 0)) > 0:
                 cfg["blocks_to_swap"] = int(v["blocks_to_swap"])
+            if int(v.get("gradient_checkpointing_skip_blocks", 0)) > 0:
+                cfg["gradient_checkpointing_skip_blocks"] = int(v["gradient_checkpointing_skip_blocks"])
             script = "anima_train_network.py"
         if resume:
             # --resume alone restores optimizer/scheduler but restarts the step count at 0 and trains the full
@@ -782,6 +787,8 @@ def build_commands(snap: dict, run_dir: Path, resume: str | None) -> list[tuple[
             cfg["convrot_int8_text_encoder"] = True
         if int(v.get("blocks_to_swap", 0)) > 0:
             cfg["blocks_to_swap"] = int(v["blocks_to_swap"])
+        if int(v.get("gradient_checkpointing_skip_blocks", 0)) > 0:
+            cfg["gradient_checkpointing_skip_blocks"] = int(v["gradient_checkpointing_skip_blocks"])
         if resume:   # same engine semantics as sd-scripts (resume_block_reason)
             cfg["resume"] = resume
             cfg["skip_until_initial_step"] = True
@@ -1074,23 +1081,30 @@ def update_vram_warning(job) -> None:
     """The warning on the training screen from what was seen (shared memory, step time, a loss that stays nan), and
     for VRAM a mark kept with the run so the next start can say the same settings will be slow again.  Nothing is
     stopped: the user decides."""
-    pr = job.progress
-    spill, slow = pr.get("spill_gb"), pr.get("slow_x")
-    parts = []
-    if spill or slow:
-        fam, values = getattr(job, "vram_ctx", ("", {}))
-        seen = (f"VRAM が足りず、メインメモリ（約 {spill:.1f}GB）で代用しているため大幅に遅くなっています。" if spill else
-                f"学習の速さが、この回でいちばん速かったときの約 {slow:.0f} 分の 1 に落ちています。VRAM が足りず、メインメモリで代用している可能性があります。")
-        parts.append(seen + "停止して、次のどれかを試してください: " + vram_advice(fam, values) + "。")
-        pr["vram_short"] = {k: values[k] for k in VRAM_KEYS if k in values}
-    if pr.get("loss_nan") is not None:
-        parts.append(f"ステップ {pr['loss_nan']} から、loss が nan（数値として計算できていない状態）のまま続いています。"
-                     "学習が壊れていて、これ以降の保存版は使えない LoRA になっている可能性があります。停止して、"
-                     "それより前の保存版を比較で確かめるか、学習率を下げてやり直すことを検討してください。")
-    if parts:
-        pr["warning"] = "".join(parts)
-    else:
-        pr.pop("warning", None)
+    lock = getattr(job, "lock", None)
+    if lock is not None:
+        lock.acquire()
+    try:
+        pr = job.progress
+        spill, slow = pr.get("spill_gb"), pr.get("slow_x")
+        parts = []
+        if spill or slow:
+            fam, values = getattr(job, "vram_ctx", ("", {}))
+            seen = (f"VRAM が足りず、メインメモリ（約 {spill:.1f}GB）で代用しているため大幅に遅くなっています。" if spill else
+                    f"学習の速さが、この回でいちばん速かったときの約 {slow:.0f} 分の 1 に落ちています。VRAM が足りず、メインメモリで代用している可能性があります。")
+            parts.append(seen + "停止して、次のどれかを試してください: " + vram_advice(fam, values) + "。")
+            pr["vram_short"] = {k: values[k] for k in VRAM_KEYS if k in values}
+        if pr.get("loss_nan") is not None:
+            parts.append(f"ステップ {pr['loss_nan']} から、loss が nan（数値として計算できていない状態）のまま続いています。"
+                         "学習が壊れていて、これ以降の保存版は使えない LoRA になっている可能性があります。停止して、"
+                         "それより前の保存版を比較で確かめるか、学習率を下げてやり直すことを検討してください。")
+        if parts:
+            pr["warning"] = "".join(parts)
+        else:
+            pr.pop("warning", None)
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def resume_block_reason(snap: dict, state_path) -> str | None:
@@ -1193,8 +1207,13 @@ class Job:
         self.stopped_at_save = False             # the safe stop reached its save point and ended the engine itself
         self.caches_done = False                 # the engine's separate cache commands all ended well
         self.engine_tidied = False               # Runner._after_engine ran (once per run)
+        self.lock = threading.RLock()            # guards self.progress against concurrent watch_vram / UI reads
         self.progress = {"phase": "queued", "step": 0, "total": None, "loss": None, "speed": None, "eta_s": None,
                          "message": "待機中"}
+
+    def progress_copy(self) -> dict:
+        with self.lock:
+            return dict(self.progress)
 
 
 def _log_error(what: str, tb: str) -> None:
@@ -1371,7 +1390,7 @@ class Runner:
         bus.publish("run", project=project.id, run=run_id, **{k: v for k, v in fields.items() if k in ("status", "progress")})
 
     def _publish(self, job: Job):
-        bus.publish("run", project=job.project.id, run=job.run_id, progress=job.progress)
+        bus.publish("run", project=job.project.id, run=job.run_id, progress=job.progress_copy())
 
     def _loop(self):
         while True:
@@ -1490,7 +1509,7 @@ class Runner:
             try:
                 t_opt = aitk_opt.stat().st_mtime
                 newest = max(saves, key=lambda x: x[0]) if saves else None
-                if newest and t_opt >= os.path.getmtime(newest[1]) - 1:
+                if newest and t_opt >= os.path.getmtime(newest[1]) - 1 and state_is_complete(aitk_opt):
                     with job.project.tx() as db:
                         row = db.execute("SELECT id, step FROM checkpoints WHERE run_id=? AND path=?",
                                          (job.run_id, str(aitk_opt))).fetchone()
@@ -1699,14 +1718,17 @@ class Runner:
             # silently becomes many times slower; warn with a concrete fix.
             while not watch_stop.wait(20):
                 baseline = job.vram_baseline
-                if job.progress.get("phase") != "training" or baseline is None:
+                with job.lock:
+                    in_training = job.progress.get("phase") == "training"
+                if not in_training or baseline is None:
                     continue   # no baseline (counter unreadable): never warn on a guess
                 g = shared_gpu_memory_gb()
-                if g is not None and g - baseline > 1.5:
-                    job.progress["spill_gb"] = round(g - baseline, 1)
-                else:
-                    job.progress.pop("spill_gb", None)
-                update_vram_warning(job)
+                with job.lock:
+                    if g is not None and g - baseline > 1.5:
+                        job.progress["spill_gb"] = round(g - baseline, 1)
+                    else:
+                        job.progress.pop("spill_gb", None)
+                    update_vram_warning(job)
 
         if snap is None:   # the run's snapshot holds every caption: the caller passes the one it has
             snap = job.project.run(job.run_id)["config"]
@@ -1738,6 +1760,7 @@ class Runner:
         tail = []
         buf = b""
         last_pub = 0.0
+        last_db = 0.0
         t_first = None
         step_first = None
         win = None          # (time, step) where the current speed window began
@@ -1764,67 +1787,73 @@ class Runner:
                 m = step_re.search(line)
                 if m and phase == "copy":
                     # texture LoRA from image pairs: the preparatory LoRA is not the result; report it as preparation
-                    job.progress["message"] = f"準備中（下準備 1/2: 加工前の画像を覚え込ませています {m.group(1)}/{m.group(2)}）"
+                    with job.lock:
+                        job.progress["message"] = f"準備中（下準備 1/2: 加工前の画像を覚え込ませています {m.group(1)}/{m.group(2)}）"
                 elif m:
                     step, tot = int(m.group(1)), int(m.group(2))
                     if total and tot != total:
                         # after a resume sd-scripts' bar spans (max_train_steps - skipped remainder);
                         # report against the configured total so the UI shows the real step number
                         step, tot = step + (total - tot), total
-                    if job.progress.get("phase") != "training":
-                        job.progress["phase"] = "training"
-                        self._set(job.project, job.run_id, status="training")
+                    started_training = False
                     now = time.time()
                     if step > 0 and t_first is None:
                         t_first, step_first = now, step
                     loss = m.group(7)
-                    job.progress.update(step=step, total=tot, loss=float(loss) if loss and loss != "nan" else None)
-                    if loss == "nan":
-                        if step != nan_last:   # the bar is printed more than once for a slow step
-                            nan_n, nan_last = nan_n + 1, step
-                            nan_from = step if nan_from is None else nan_from
-                        if nan_n >= NAN_STEPS and job.progress.get("loss_nan") != nan_from:
-                            job.progress["loss_nan"] = nan_from
+                    with job.lock:
+                        if job.progress.get("phase") != "training":
+                            job.progress["phase"] = "training"
+                            started_training = True
+                        job.progress.update(step=step, total=tot, loss=float(loss) if loss and loss != "nan" else None)
+                        if loss == "nan":
+                            if step != nan_last:   # the bar is printed more than once for a slow step
+                                nan_n, nan_last = nan_n + 1, step
+                                nan_from = step if nan_from is None else nan_from
+                            if nan_n >= NAN_STEPS and job.progress.get("loss_nan") != nan_from:
+                                job.progress["loss_nan"] = nan_from
+                                update_vram_warning(job)
+                        elif loss:
+                            nan_n, nan_from, nan_last = 0, None, None
+                            if job.progress.pop("loss_nan", None) is not None:
+                                update_vram_warning(job)
+                        if win is None or step < win[1]:
+                            win = (now, step)
+                        elif step - win[1] >= SLOW_WINDOW:
+                            w = (now - win[0]) / (step - win[1])
+                            win = (now, step)
+                            best = w if best is None else min(best, w)
+                            slow_n = slow_n + 1 if w > best * SLOW_FACTOR else 0
+                            if slow_n >= SLOW_WINDOWS:
+                                job.progress["slow_x"] = round(w / best, 1)
+                                job.progress["recent_speed"] = w
+                            else:
+                                job.progress.pop("slow_x", None)
+                                job.progress.pop("recent_speed", None)
                             update_vram_warning(job)
-                    elif loss:
-                        nan_n, nan_from, nan_last = 0, None, None
-                        if job.progress.pop("loss_nan", None) is not None:
-                            update_vram_warning(job)
-                    if win is None or step < win[1]:
-                        win = (now, step)
-                    elif step - win[1] >= SLOW_WINDOW:
-                        w = (now - win[0]) / (step - win[1])
-                        win = (now, step)
-                        best = w if best is None else min(best, w)
-                        slow_n = slow_n + 1 if w > best * SLOW_FACTOR else 0
-                        if slow_n >= SLOW_WINDOWS:
-                            job.progress["slow_x"] = round(w / best, 1)
-                            job.progress["recent_speed"] = w
+                        if t_first is not None and step - step_first >= 5:
+                            # after a slowdown the average since the start would promise far too early an end
+                            spd = job.progress.get("recent_speed") or (now - t_first) / (step - step_first)
+                            job.progress["speed"] = round(spd, 3)
+                            # plus the comparison images made right after training, as long as they took last time
+                            job.progress["eta_s"] = int(spd * (tot - step)) + (job.eval_eta or 0)
+                            job.progress["eval_s"] = job.eval_eta
                         else:
-                            job.progress.pop("slow_x", None)
-                            job.progress.pop("recent_speed", None)
-                        update_vram_warning(job)
-                    if t_first is not None and step - step_first >= 5:
-                        # after a slowdown the average since the start would promise far too early an end
-                        spd = job.progress.get("recent_speed") or (now - t_first) / (step - step_first)
-                        job.progress["speed"] = round(spd, 3)
-                        # plus the comparison images made right after training, as long as they took last time
-                        job.progress["eta_s"] = int(spd * (tot - step)) + (job.eval_eta or 0)
-                        job.progress["eval_s"] = job.eval_eta
-                    else:
-                        job.progress["eta_s"] = None   # 計測中
-                    if not job.stop_after_step:
-                        job.progress["message"] = "学習中"
-                    hist = job.progress.setdefault("loss_hist", [])
-                    if job.progress["loss"] is not None and (not hist or hist[-1][0] != step):
-                        hist.append([step, round(job.progress["loss"], 5)])
-                        if len(hist) > 400:
-                            job.progress["loss_hist"] = hist[::2]
+                            job.progress["eta_s"] = None   # 計測中
+                        if not job.stop_after_step:
+                            job.progress["message"] = "学習中"
+                        hist = job.progress.setdefault("loss_hist", [])
+                        if job.progress["loss"] is not None and (not hist or hist[-1][0] != step):
+                            hist.append([step, round(job.progress["loss"], 5)])
+                            if len(hist) > 400:
+                                job.progress["loss_hist"] = hist[::2]
+                    if started_training:
+                        self._set(job.project, job.run_id, status="training")
                 elif phase == "preparing" or job.progress.get("phase") == "preparing":
                     if CACHE_RE.search(line) or TQDM_RE.search(line):
                         mm = TQDM_RE.search(line)
                         label = "キャッシュ作成" if CACHE_RE.search(line) else "モデル読み込み・キャッシュ作成"
-                        job.progress["message"] = f"準備中（{label}）" + (f" {mm.group(2)}/{mm.group(3)}" if mm else "")
+                        with job.lock:
+                            job.progress["message"] = f"準備中（{label}）" + (f" {mm.group(2)}/{mm.group(3)}" if mm else "")
             now = time.time()
             if now - last_poll > 2:
                 last_poll = now
@@ -1840,8 +1869,21 @@ class Runner:
             if now - last_pub > 1.0:
                 last_pub = now
                 logf.flush()
-                self._publish(job)
-                job.project.q("UPDATE runs SET progress=? WHERE id=?",
-                              (json.dumps(job.progress, ensure_ascii=False), job.run_id))
+                snap_prog = job.progress_copy()
+                # Send only the latest loss point over SSE instead of re-serializing up to 400 points every second
+                sse_prog = {k: v for k, v in snap_prog.items() if k != "loss_hist"}
+                hist = snap_prog.get("loss_hist")
+                if hist:
+                    sse_prog["loss_point"] = hist[-1]
+                bus.publish("run", project=job.project.id, run=job.run_id, progress=sse_prog)
+                if now - last_db >= 5.0:
+                    last_db = now
+                    job.project.q("UPDATE runs SET progress=? WHERE id=?",
+                                  (json.dumps(snap_prog, ensure_ascii=False), job.run_id))
         rc = job.proc.wait()
+        try:
+            job.project.q("UPDATE runs SET progress=? WHERE id=?",
+                          (json.dumps(job.progress_copy(), ensure_ascii=False), job.run_id))
+        except Exception:
+            pass
         return rc, "\n".join(tail[-200:])

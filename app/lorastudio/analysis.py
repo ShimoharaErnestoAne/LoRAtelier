@@ -26,11 +26,34 @@ from .gpu import gpu
 
 ANALYZER_VERSION = "ai-4"   # keep in sync with worker/analysis_worker.py
 WORKER_SCRIPT = config.APP_DIR / "worker" / "analysis_worker.py"
+DEFAULT_TAGGER = "wd14_eva02"
+ANALYSIS_TAGGERS = {
+    "wd14_eva02": {"label": "WD14 EVA02-Large v3（標準・Apache-2.0）",
+                   "note": "従来の既定タガー。imgutils 経由で動作します。"},
+    "camie-tagger-v2": {"label": "Camie Tagger v2（約 7 万語・衣装/小物に強い・GPL-3.0）",
+                        "note": "i2t と同じ models/i2t を共用します（未取得時は初回に約 789MB 取得）。"},
+    "pixai-tagger-v0.9": {"label": "PixAI Tagger v0.9（新しいキャラに強い・Apache-2.0）",
+                          "note": "i2t と同じ models/i2t を共用します（未取得時は初回に約 1.27GB 取得）。"},
+}
 
 
-def ai_key(sha: str, crop) -> str:
+def current_tagger() -> str:
+    t = config.settings().get("analysis_tagger") or DEFAULT_TAGGER
+    return t if t in ANALYSIS_TAGGERS else DEFAULT_TAGGER
+
+
+def set_tagger(name: str) -> str:
+    if name not in ANALYSIS_TAGGERS:
+        raise ValueError(f"未知のタガーです: {name}")
+    config.settings().set("analysis_tagger", name)
+    return name
+
+
+def ai_key(sha: str, crop, tagger: str | None = None) -> str:
     c = "full" if not crop else "-".join(str(int(v)) for v in crop)
-    return f"{ANALYZER_VERSION}:{sha[:24]}:{c}"
+    t = current_tagger() if tagger is None else tagger
+    base = f"{ANALYZER_VERSION}:{sha[:24]}:{c}"
+    return base if not t or t == DEFAULT_TAGGER else f"{base}:{t}"
 
 
 def _cache_path(key: str) -> Path:
@@ -53,8 +76,11 @@ def cache_put(key: str, value) -> None:
 
 
 def _other_image(old_key: str | None, new_key: str) -> bool:
-    """The analysis is of another picture (file or crop), not only of a newer analyzer: the caption is made again."""
-    return bool(old_key) and old_key.split(":")[-2:] != new_key.split(":")[-2:]
+    """The analysis is of another picture (file, crop, or tagger), not only of a newer analyzer: the caption is made again."""
+    if not old_key:
+        return False
+    op, np_ = old_key.split(":"), new_key.split(":")
+    return op[1:3] != np_[1:3] or op[3:] != np_[3:]
 
 
 def _policy(meta: dict, trigger: str | None = None) -> str:
@@ -722,7 +748,8 @@ class Analyzer:
         img = project.image(image_id)
         if img is None or img["removed"]:
             return
-        key = ai_key(img["sha"], img.get("crop"))
+        tagger = current_tagger()
+        key = ai_key(img["sha"], img.get("crop"), tagger=tagger)
         recaption = _other_image(img.get("ai_key"), key)
         with self._qlock:
             forced = (project.id, image_id) in self._forced
@@ -746,11 +773,15 @@ class Analyzer:
             return
         project.set_fields(image_id, ai_status="running")
         bus.image_changed(project.id, image_id)
-        res = worker.call("analyze", path=str(project.source_path(img)), crop=img.get("crop"))
+        extra_kw = {}
+        if tagger != DEFAULT_TAGGER:
+            from . import i2tlink
+            extra_kw = {"tagger": tagger, "i2t_dir": str(i2tlink.I2T_DIR), "models_dir": str(i2tlink.models_dir())}
+        res = worker.call("analyze", path=str(project.source_path(img)), crop=img.get("crop"), **extra_kw)
         if res.get("ok"):   # valid for this file and crop even if the image was cropped again meanwhile (undo)
             cache_put(key, res["result"])
         cur = project.image(image_id)
-        if cur is None or ai_key(cur["sha"], cur.get("crop")) != key:
+        if cur is None or ai_key(cur["sha"], cur.get("crop"), tagger=tagger) != key:
             return  # crop changed meanwhile; a new request has been queued
         if res.get("ok"):
             project.set_fields(image_id, ai=res["result"], ai_key=key, ai_status="done", ai_error=None)
