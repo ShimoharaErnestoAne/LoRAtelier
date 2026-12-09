@@ -30,3 +30,4 @@ __pycache__/
 
 # tests are kept only on this PC (not published)
 /app/tests/
+/engines/bundled/*/tests/
