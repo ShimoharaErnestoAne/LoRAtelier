@@ -56,9 +56,9 @@ def build_router(get_project: Callable) -> APIRouter:
         mode = b.get("mode", "sigma")
         try:
             if mode == "beta":
-                sigma_rel, beta = None, float(b.get("beta", 0.95))
+                sigma_rel, beta = None, float(b.get("beta", ema.DEFAULT_BETA))
             else:
-                sigma_rel, beta = float(b.get("sigma_rel", 0.05)), 0.95
+                sigma_rel, beta = float(b.get("sigma_rel", ema.DEFAULT_SIGMA_REL)), ema.DEFAULT_BETA
             return ema.merge_run_checkpoints(p, rid, paths, sigma_rel=sigma_rel, beta=beta)
         except ValueError as e:
             raise HTTPException(400, str(e))

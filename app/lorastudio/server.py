@@ -2706,7 +2706,7 @@ def train_batch(pid: str, body: dict):
             v["network_alpha"] = round(float(plan["values"]["network_alpha"]) * x / float(plan["values"]["network_dim"]), 4)
         if field == "max_train_steps" and v["save_every_n_steps"] > x:
             v["save_every_n_steps"] = x
-        errs = presets.validate(plan["model"]["family"], v)
+        errs = presets.validate(plan["model"]["family"], v, plan["model"].get("variant"))
         if errs:
             raise HTTPException(400, f"{label} {x:g}: " + " / ".join(errs))
         variants.append((x, v, [k for k in v if v[k] != plan["defaults"].get(k)]))

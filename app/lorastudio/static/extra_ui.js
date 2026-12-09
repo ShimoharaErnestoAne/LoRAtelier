@@ -5,10 +5,39 @@
  */
 "use strict";
 
+// The share of each chosen checkpoint (oldest first) in the merge, as lora_post_hoc_ema.py computes it
+// (same as ema.merge_weights).  null: sigma_rel has no solution (above 1/sqrt(12)).
+function emaWeights(n, sigma, beta) {
+  let g = null;
+  if (sigma != null) {
+    const t = sigma ** -2;
+    const f = (x) => x ** 3 + 7 * x ** 2 + (16 - t) * x + (12 - t);
+    const df = (x) => 3 * x ** 2 + 14 * x + (16 - t);
+    g = t;   // Newton from the right of the largest root (f is convex for x > 0): converges to it
+    for (let k = 0; k < 200; k++) {
+      const step = f(g) / df(g);
+      g -= step;
+      if (!isFinite(g)) return null;
+      if (Math.abs(step) < 1e-12) break;
+    }
+    if (g < -1e-9 || Math.abs(f(g)) > 1e-6) return null;
+  }
+  let w = [1, ...Array(n - 1).fill(0)];
+  for (let i = 1; i < n; i++) {
+    const b = g != null ? (1 - 1 / i) ** (g + 1) : beta;
+    w = w.map((x) => x * b);
+    w[i] += 1 - b;
+  }
+  return w;
+}
+
 function drawEmaPanel(run, ckpts) {
   const el = $("#r-ema");
   if (!el) return;
-  const regular = ckpts.filter((c) => c.step == null || c.step > 0);
+  // the list comes in SQL order (step, id), where the final version (step null) is first: put it last, as the
+  // server's ema._sort_key does, so the newest 4 picked by default include it
+  const regular = ckpts.filter((c) => c.step == null || c.step > 0)
+    .sort((a, b) => (a.step == null) - (b.step == null) || (a.step ?? 0) - (b.step ?? 0) || (a.id ?? 0) - (b.id ?? 0));
   if (regular.length < 2) {
     el.hidden = true;
     return;
@@ -21,16 +50,40 @@ function drawEmaPanel(run, ckpts) {
       ${regular.map((c) => `<label><input type="checkbox" class="ema-ck" value="${esc(c.path)}" ${defPaths.has(c.path) ? "checked" : ""}> ${esc(ckLabel(c.step ?? "final"))}</label>`).join(" ")}</div>
     <div class="row small" style="margin-top:8px">
       方式 <select id="ema-mode"><option value="sigma">Power Function EMA（sigma_rel・推奨）</option><option value="beta">固定減衰率（beta）</option></select>
-      <span id="ema-p-sigma">sigma_rel <input type="number" id="ema-sigma" value="0.05" step="0.01" min="0.005" max="0.5" style="width:76px"></span>
-      <span id="ema-p-beta" hidden>beta <input type="number" id="ema-beta" value="0.95" step="0.01" min="0.1" max="0.999" style="width:76px"></span>
+      <span id="ema-p-sigma">sigma_rel <input type="number" id="ema-sigma" value="0.25" step="0.01" min="0.005" max="0.28" style="width:76px"></span>
+      <span id="ema-p-beta" hidden>beta <input type="number" id="ema-beta" value="0.5" step="0.05" min="0.1" max="0.999" style="width:76px"></span>
       <button class="primary" id="ema-go">EMA 合成を作成</button>
     </div>
+    <div id="ema-w" class="small" style="margin-top:6px"></div>
     <div id="ema-out" class="small" style="margin-top:6px"></div></details>`;
+  // what each chosen version contributes, before merging: a setting that leaves one version at ~100% makes a copy
+  const showWeights = () => {
+    const box = $("#ema-w", el);
+    const picked = regular.filter((c) => $$(".ema-ck:checked", el).some((x) => x.value === c.path));
+    if (picked.length < 2) { box.textContent = ""; return; }
+    const isBeta = $("#ema-mode", el).value === "beta";
+    const w = emaWeights(picked.length, isBeta ? null : parseFloat($("#ema-sigma", el).value),
+                         parseFloat($("#ema-beta", el).value));
+    if (!w || w.some((x) => !isFinite(x))) {
+      box.innerHTML = `<span class="err">この値では合成できません（sigma_rel は 0.28 以下にしてください）。</span>`;
+      return;
+    }
+    const parts = picked.map((c, i) => `${esc(ckLabel(c.step ?? "final"))} ${Math.round(w[i] * 100)}%`);
+    const top = Math.max(...w);
+    box.innerHTML = `合成の割合: ${parts.join(" / ")}`
+      + (top >= 0.9 ? ` <span class="warntext">— ほぼ 1 つの版の複製になります。値を見直してください。</span>` : "")
+      + (!isBeta ? `<div class="muted">sigma_rel 方式では、選んだ中でいちばん古い版は合成に入りません（割合 0%）。</div>` : "");
+  };
   $("#ema-mode", el).onchange = (e) => {
     const isBeta = e.target.value === "beta";
     $("#ema-p-sigma", el).hidden = isBeta;
     $("#ema-p-beta", el).hidden = !isBeta;
+    showWeights();
   };
+  $$(".ema-ck", el).forEach((x) => x.onchange = showWeights);
+  $("#ema-sigma", el).oninput = showWeights;
+  $("#ema-beta", el).oninput = showWeights;
+  showWeights();
   $("#ema-go", el).onclick = async (ev) => {
     const b = ev.currentTarget;
     const paths = $$(".ema-ck:checked", el).map((x) => x.value);
@@ -72,6 +125,9 @@ function drawOptimizerPresets(el, plan) {
       ov.optimizer_type = p.value;
       if (p.lr_scheduler != null && "lr_scheduler" in plan.values) ov.lr_scheduler = p.lr_scheduler;
       if (p.learning_rate != null && "learning_rate" in plan.values) ov.learning_rate = p.learning_rate;
+      // a choice without its own LR after Prodigy (LR 1.0): that LR is out of range for the other optimizers
+      // (presets.validate refuses the start above 1e-2), so it goes back to the default
+      else if (p.learning_rate == null && "learning_rate" in ov && +ov.learning_rate > 1e-2) delete ov.learning_rate;
     });
   });
 }
@@ -177,7 +233,7 @@ async function drawExtraSettingsPanels() {
         const cur = d.current;
         const choices = d.choices || {};
         tgEl.innerHTML = `<h2>素材の自動解析タガー</h2>
-          <div class="muted small">LoRA 素材の自動判定・タグ生成に使うタガーを選びます。Camie Tagger v2 や PixAI Tagger v0.9 は「画像からプロンプト（i2t）」と同じモデルフォルダーを共用します。切り替えたあとの新規解析・再解析から新しいタガーが使われます（既存の解析キャッシュはタガー別に保持されます）。</div>
+          <div class="muted small">LoRA 素材の自動判定・タグ生成に使うタガーを選びます。Camie Tagger v2 や PixAI Tagger v0.9 は「画像からプロンプト（i2t）」と同じモデルフォルダーを共用します。ここで選んだタガーは、これから素材の解析を始めるプロジェクトで使われます。すでに解析したプロジェクトは、同じ学習データの中でタグの付け方がそろうように、最初に解析したときのタガーを使い続けます。</div>
           <div class="row" style="margin-top:8px">
             <select id="s-tagger-sel">${Object.entries(choices).map(([k, v]) =>
               `<option value="${esc(k)}" ${k === cur ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select>
@@ -188,7 +244,7 @@ async function drawExtraSettingsPanels() {
           try {
             await api("/api/analysis/tagger", { method: "PUT", body: { tagger: val } });
             $("#s-tagger-note", tgEl).textContent = (choices[val] || {}).note || "";
-            toast("素材の自動解析タガーを変更しました（新規解析・再解析から反映されます）");
+            toast("素材の自動解析タガーを変更しました（これから解析を始めるプロジェクトから使われます）");
           } catch (err) { fail(err); }
         };
       }

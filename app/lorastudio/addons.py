@@ -702,6 +702,8 @@ def catalog_view() -> list[dict]:
 _speedup_lock = threading.Lock()
 _speedup: dict = {"state": "idle", "message": "", "error": None}
 COMFY_TRITON_PIN = "triton-windows==3.4.0.post21"
+# the version tested with envs/comfy (torch 2.8.0+cu128, Python 3.11); a wheel only, never built from source
+COMFY_SAGE_PIN = "sageattention==1.0.6"
 
 
 def speedup_state() -> dict:
@@ -752,9 +754,7 @@ def start_comfy_speedup(include_sage: bool = True) -> dict:
             if include_sage:
                 with _speedup_lock:
                     _speedup["message"] = "sageattention を導入しています…"
-                r2 = pip_install("sageattention", only_binary=True)
-                if r2.returncode != 0:
-                    r2 = pip_install("sageattention")
+                r2 = pip_install(COMFY_SAGE_PIN, only_binary=True)
                 if r2.returncode != 0:
                     tail = (r2.stderr or r2.stdout)[-500:]
                     raise RuntimeError(

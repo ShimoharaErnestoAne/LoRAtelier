@@ -492,6 +492,12 @@ def check_extras(form: dict, model: dict | None) -> list[str]:
         errors.append("アテンションの種類が正しくありません。")
     elif att in ATTENTION_PACKAGES and not attention_installed()[att]:
         errors.append(f"{ATTENTION_LABEL[att]} は ComfyUI の環境に入っていないため使えません。詳細設定のアテンションを「標準」にしてください。")
+    # torch.compile asked for by this request (the global setting is checked in set_comfy_perf / effective_perf):
+    # without Triton, ComfyUI fails in the middle of sampling
+    smp = form.get("sampling") if isinstance(form.get("sampling"), dict) else {}
+    if smp.get("compile") == "on" and not attention_installed().get("triton"):
+        errors.append("torch.compile を使うには Triton が要りますが、ComfyUI の環境に入っていません。"
+                      "設定の「生成の高速化」から導入するか、詳細設定の torch.compile を「使わない」にしてください。")
     return errors
 
 

@@ -46,7 +46,16 @@ def to_8bit(im: Image.Image) -> Image.Image:
         a = a * (255.0 / hi)          # 32-bit values: the brightest pixel becomes white
     elif hi > 255 or im.mode.startswith("I;16"):
         a = a / 257.0                 # 16-bit values
-    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+    out = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+    # keep what the callers read after this: EXIF (exif_transpose) and the transparent grey value (PNG tRNS), which
+    # becomes an alpha channel (scaled to 8 bits it would also match other greys)
+    info = dict(im.info)
+    trans = info.pop("transparency", None)
+    if isinstance(trans, (int, float)):
+        alpha = np.where(np.asarray(im) == trans, 0, 255).astype(np.uint8)
+        out = Image.merge("LA", (out, Image.fromarray(alpha)))
+    out.info.update(info)
+    return out
 
 
 def sha256_file(path: Path) -> str:

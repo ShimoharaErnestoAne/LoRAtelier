@@ -376,7 +376,7 @@ def preflight(project, used_images: list[dict], values: dict) -> dict:
     werr = _write_error(project.runs_dir)
     if werr:
         errors.append(f"書き込みできません: {project.runs_dir} ({werr})")
-    errors += presets.validate(fam, values)
+    errors += presets.validate(fam, values, model.get("variant"))
     warnings += presets.setting_warnings(fam, values)
     return {"errors": errors, "warnings": warnings, "info": info}
 
@@ -622,6 +622,9 @@ def _common_save(v, out_dir, out_name, state: bool = True):
            "max_data_loader_n_workers": 0}
     if state:
         cfg["save_last_n_steps_state"] = int(v["save_every_n_steps"]) * 2
+    opt_args = presets.engine_optimizer_args(v)   # 「オプティマイザーの追加オプション」 (sd-scripts and musubi-tuner)
+    if opt_args:
+        cfg["optimizer_args"] = opt_args
     return cfg
 
 
@@ -873,6 +876,9 @@ def aitk_config(snap: dict, run_dir: Path) -> dict:
                    "prompts": [snap.get("trigger") or "a picture"], "neg": "", "seed": int(v["seed"]), "walk_seed": False,
                    "guidance_scale": 1, "sample_steps": 6},
     }
+    params = presets.aitk_optimizer_params(v)   # TrainConfig.optimizer_params, given to the optimizer as keywords
+    if params:
+        proc["train"]["optimizer_params"] = params
     return {"job": "extension", "config": {"name": snap["output_name"], "process": [proc]},
             "meta": {"name": "[name]", "version": "1.0"}}
 
@@ -934,6 +940,8 @@ def _enhance_commands(snap: dict, run_dir: Path, launch: list[str]) -> list[tupl
                "max_train_steps": int(v["max_train_steps"]), "save_every_n_steps": int(v["save_every_n_steps"]),
                "max_denoising_steps": 20, "seed": int(v["seed"]), "mixed_precision": "bf16", "sdpa": True,
                "gradient_checkpointing": True}
+        if presets.engine_optimizer_args(v):   # sdxl_train_leco.py takes the same optimizer arguments
+            cfg["optimizer_args"] = presets.engine_optimizer_args(v)
         if VARIANTS[snap["model"]["variant"]]["prediction"] == "v":
             cfg.update(v_parameterization=True, zero_terminal_snr=True)
         cfg_path = run_dir / "train.toml"

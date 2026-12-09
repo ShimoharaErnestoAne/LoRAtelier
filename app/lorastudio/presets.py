@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import ast
 import math
+import re
 
 PRESET_VERSION = "2026.10.07-2"
 # -2: SDXL lr 1e-4 / alpha=dim/2 -> lr 4e-4 / alpha=dim.  Verified on Illustrious-XL v2.0 (Pepper, 20 images):
@@ -27,6 +29,10 @@ FIELDS = {
     "train_batch_size": ("バッチサイズ", "int", ""),
     "seed": ("seed", "int", ""),
     "optimizer_type": ("オプティマイザー", "str", ""),
+    "optimizer_args": ("オプティマイザーの追加オプション", "str",
+                       "「名前=値」を空白で区切って書きます（例: weight_decay=0.01 betas=0.9,0.99）。空のときは、"
+                       "オプティマイザーごとの既定値で学習します。受け付ける名前はオプティマイザーごとに違うので、"
+                       "オプティマイザーを変えたときは書いた名前を確かめてください。学習率は「学習率」の欄で決めます。"),
     "lr_scheduler": ("学習率スケジューラー", "str", ""),
     "blocks_to_swap": ("ブロックスワップ数", "int", "VRAM が足りないときに増やします（遅くなります）。"),
     "gradient_checkpointing_skip_blocks": ("勾配チェックポイント除外ブロック数", "int",
@@ -63,7 +69,7 @@ def auto_steps(family: str, kind: str, n_images: int) -> int:
 
 def defaults(family: str, kind: str, variant: str, n_images: int, vram_mb: int | None, method: str | None = None) -> dict:
     if kind == "enhance":
-        return _enhance_defaults(family, method, n_images, vram_mb)
+        return {**_enhance_defaults(family, method, n_images, vram_mb), "optimizer_args": ""}
     steps = auto_steps(family, kind, n_images)
     save_every = max(100, int(round(steps / 8 / 50) * 50))
     d = {"max_train_steps": steps, "save_every_n_steps": save_every, "seed": 42, "resolution": 1024,
@@ -139,6 +145,7 @@ def defaults(family: str, kind: str, variant: str, n_images: int, vram_mb: int |
                  lr_scheduler="constant", resolution=2048)
     if family in NO_CAPTION_DROPOUT:
         del d["caption_dropout_rate"]   # not shown, not varied in まとめて予約
+    d["optimizer_args"] = ""   # none: each optimizer's own defaults
     return d
 
 
@@ -195,7 +202,7 @@ def merged(defaults_: dict, overrides: dict) -> tuple[dict, list[str]]:
 
 # Settings whose sensible values depend on the model family (engine docs give different values per family).
 # They are copied only between projects of the same family.
-FAMILY_KEYS = {"learning_rate", "network_dim", "network_alpha", "train_batch_size", "optimizer_type",
+FAMILY_KEYS = {"learning_rate", "network_dim", "network_alpha", "train_batch_size", "optimizer_type", "optimizer_args",
                "lr_scheduler", "blocks_to_swap", "gradient_checkpointing_skip_blocks",
                "convrot_int8", "convrot_int8_text_encoder"}
 _STEP_KEYS = {"max_train_steps", "save_every_n_steps"}
@@ -239,7 +246,14 @@ def apply_snapshot(snap: dict, family: str, fixed_steps: bool = False) -> tuple[
 # families whose engine can keep part of the model in system memory while training (blocks_to_swap): the largest value
 BLOCK_SWAP_MAX = {"anima": 26, "krea2": 26, "qwen_image": 58, "qwen_image21": 31, "zimage": 28, "moss_image": 40}
 # sd-scripts v0.13.0 partial gradient checkpointing (--gradient_checkpointing_skip_blocks): Anima / MOSS-Image
-SKIP_BLOCKS_MAX = {"anima": 40, "moss_image": 42}
+# The engine refuses more than the model's block count after loading it: Anima 2B has 28 blocks (the engine's
+# fixed count), Anima 2.9B (variant anima29, built by bridges/anima_blocks.py) 40, MOSS-Image 42.
+SKIP_BLOCKS_MAX = {"anima": 28, "moss_image": 42}
+SKIP_BLOCKS_MAX_VARIANT = {"anima29": 40}
+
+
+def skip_blocks_max(family: str, variant: str | None = None) -> int | None:
+    return SKIP_BLOCKS_MAX_VARIANT.get(variant or "", SKIP_BLOCKS_MAX.get(family))
 
 
 def is_prodigy(opt: str) -> bool:
@@ -277,7 +291,74 @@ def optimizer_presets(family: str) -> list[dict]:
     ]
 
 
-def validate(family: str, values: dict) -> list[str]:
+_ARG_NAME = re.compile(r"(?:^|(?<=[\s,;]))([A-Za-z_]\w*)\s*=")
+# ai-toolkit passes these itself next to optimizer_params (toolkit/optimizer.py get_optimizer at the pinned commit):
+# lr always, eps=1e-6 for every optimizer but these (a second eps would stop the run: "multiple values")
+_AITK_OWN_EPS_OK = ("automagic", "lion", "adafactor", "adamconvrot")
+
+
+def parse_optimizer_args(text) -> list[tuple[str, str, object]]:
+    """「オプティマイザーの追加オプション」: "name=value" pairs separated by spaces (or commas / semicolons between
+    pairs).  Returns (name, value as written, value read).  The engines read each value with ast.literal_eval
+    (sd-scripts library/optimizer.py, musubi-tuner training/trainer_base.py), so it is read the same way here and a
+    value they would refuse is refused before the start.  Raises ValueError with a message for the page."""
+    s = str(text or "").strip()
+    if not s:
+        return []
+    found = list(_ARG_NAME.finditer(s))
+    if not found or s[:found[0].start()].strip(" ,;"):
+        raise ValueError("オプティマイザーの追加オプションは「名前=値」の形で書いてください（例: weight_decay=0.01）。")
+    out, seen = [], set()
+    for i, m in enumerate(found):
+        name = m.group(1)
+        end = found[i + 1].start() if i + 1 < len(found) else len(s)
+        raw = s[m.end():end].strip().rstrip(",;").strip()
+        if not raw:
+            raise ValueError(f"オプティマイザーの追加オプション「{name}」の値がありません。")
+        if name in seen:
+            raise ValueError(f"オプティマイザーの追加オプション「{name}」が 2 回書かれています。")
+        seen.add(name)
+        if "=" in raw:
+            raise ValueError(f"オプティマイザーの追加オプション「{name}」の値に「=」は使えません。")
+        try:
+            val = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            raise ValueError(f"オプティマイザーの追加オプション「{name}」の値「{raw}」を読めません。数（0.01、1e-8）、"
+                             "True / False、0.9,0.99 のような数の組で書き、文字は '...' で囲んでください。") from None
+        out.append((name, raw, val))
+    return out
+
+
+def engine_optimizer_args(values: dict) -> list[str]:
+    """The pairs for sd-scripts / musubi-tuner (optimizer_args = ["name=value", ...])."""
+    return [f"{n}={raw}" for n, raw, _ in parse_optimizer_args(values.get("optimizer_args"))]
+
+
+def aitk_optimizer_params(values: dict) -> dict:
+    """The pairs for ai-toolkit (train.optimizer_params, a dict given to the optimizer as keyword arguments)."""
+    def plain(v):
+        return [plain(x) for x in v] if isinstance(v, (tuple, list)) else v
+    return {n: plain(v) for n, _, v in parse_optimizer_args(values.get("optimizer_args"))}
+
+
+def _optimizer_args_errors(family: str, values: dict) -> list[str]:
+    try:
+        pairs = parse_optimizer_args(values.get("optimizer_args"))
+    except ValueError as e:
+        return [str(e)]
+    names = {n for n, _, _ in pairs}
+    errs = []
+    if names & {"lr", "learning_rate"}:
+        errs.append("学習率は、オプティマイザーの追加オプションではなく「学習率」の欄で決めてください。")
+    if family in AITK_FAMILIES and "eps" in names:
+        opt = str(values.get("optimizer_type") or "").lower()
+        if not opt.startswith(_AITK_OWN_EPS_OK):
+            errs.append(f"このモデルの学習エンジン（ai-toolkit）は、オプティマイザー「{values.get('optimizer_type')}」の eps を"
+                        "自分で決めて渡すため、追加オプションに eps は書けません。")
+    return errs
+
+
+def validate(family: str, values: dict, variant: str | None = None) -> list[str]:
     """Reject inconsistent settings instead of sending them to the engine."""
     errs = []
     if values["max_train_steps"] < 50:
@@ -296,7 +377,7 @@ def validate(family: str, values: dict) -> list[str]:
     bmax = BLOCK_SWAP_MAX.get(family)
     if bmax is not None and not (0 <= int(values.get("blocks_to_swap", 0)) <= bmax):
         errs.append(f"ブロックスワップ数は 0〜{bmax} にしてください。")
-    smax = SKIP_BLOCKS_MAX.get(family)
+    smax = skip_blocks_max(family, variant)
     if smax is not None and not (0 <= int(values.get("gradient_checkpointing_skip_blocks", 0)) <= smax):
         errs.append(f"勾配チェックポイント除外ブロック数は 0〜{smax} にしてください。")
     if family == "krea2" and int(values.get("train_batch_size", 1)) > 1 and int(values.get("blocks_to_swap", 0)) > 0:
@@ -317,6 +398,7 @@ def validate(family: str, values: dict) -> list[str]:
             rate = -1.0
         if not (0 <= rate < 1):
             errs.append("説明文ドロップアウト率は 0 以上 1 未満の数で入れてください（10% なら 0.1）。")
+    errs += _optimizer_args_errors(family, values)
     return errs
 
 

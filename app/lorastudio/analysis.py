@@ -49,6 +49,34 @@ def set_tagger(name: str) -> str:
     return name
 
 
+_tagger_lock = threading.Lock()
+
+
+def _key_tagger(key: str) -> str:
+    parts = key.split(":")
+    return parts[3] if len(parts) > 3 else DEFAULT_TAGGER
+
+
+def project_tagger(project) -> str:
+    """The tagger of this project's analyses: fixed at its first analysis, so the tags of all its images come from
+    one model and one threshold (images added after the setting was changed would otherwise be tagged differently
+    from the rest of the same training set).  The setting chooses it for projects not analysed yet; a project
+    analysed before this was recorded keeps the tagger most of its images were analysed with."""
+    with _tagger_lock:
+        t = project.meta("analysis_tagger")
+        if t in ANALYSIS_TAGGERS:
+            return t
+        seen: dict[str, int] = {}
+        for r in project.q("SELECT ai_key FROM images WHERE ai_key IS NOT NULL AND ai_key != ''"):
+            k = _key_tagger(r["ai_key"])
+            seen[k] = seen.get(k, 0) + 1
+        t = max(seen, key=seen.get) if seen else current_tagger()
+        if t not in ANALYSIS_TAGGERS:
+            t = DEFAULT_TAGGER
+        project.set_meta(analysis_tagger=t)
+        return t
+
+
 def ai_key(sha: str, crop, tagger: str | None = None) -> str:
     c = "full" if not crop else "-".join(str(int(v)) for v in crop)
     t = current_tagger() if tagger is None else tagger
@@ -380,7 +408,7 @@ class Analyzer:
         if force and recaption:
             with self._qlock:
                 self._recaption().add((project.id, image_id))
-        key = ai_key(img["sha"], img.get("crop"))
+        key = ai_key(img["sha"], img.get("crop"), tagger=project_tagger(project))
         if not force and img.get("ai_key") == key and img["ai_status"] == "done":
             self.ensure_caption(project, image_id)
             self.ensure_mask(project, image_id)
@@ -748,7 +776,7 @@ class Analyzer:
         img = project.image(image_id)
         if img is None or img["removed"]:
             return
-        tagger = current_tagger()
+        tagger = project_tagger(project)
         key = ai_key(img["sha"], img.get("crop"), tagger=tagger)
         recaption = _other_image(img.get("ai_key"), key)
         with self._qlock:
