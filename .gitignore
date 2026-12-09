@@ -27,3 +27,7 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# test files kept only on this PC (not published)
+/app/tests/test_neon_fixes_1209.py
+/app/tests/test_optimizer_args_1209.py
